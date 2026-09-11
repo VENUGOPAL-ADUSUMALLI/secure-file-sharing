@@ -1,0 +1,112 @@
+{% extends "console/base.html" %}
+{% block title %}{{ file.file_id }} — E2EE Vault Console{% endblock %}
+{% block content %}
+  <h1>{{ file.file_id }}</h1>
+  <p class="sub">
+    <span class="pill">{{ label }}</span>
+    owned by <strong>{{ summary.owner }}</strong> ·
+    ciphertext <span class="mono">{{ blob }}</span>
+  </p>
+
+  <h2>Members with access</h2>
+  {% if members %}
+    <table>
+      <tr><th>User</th><th>Read as them</th><th></th></tr>
+      {% for member in members %}
+        <tr>
+          <td>{{ member }}</td>
+          <td><a href="{% url 'console:view-as' %}?file_id={{ file.file_id|urlencode }}&amp;as_user={{ member|urlencode }}">view as {{ member }}</a></td>
+          <td>
+            <form method="post" style="border:0;padding:0;margin:0;background:none">
+              {% csrf_token %}
+              <input type="hidden" name="action" value="revoke">
+              <input type="hidden" name="username" value="{{ member }}">
+              <button class="danger small" type="submit">Revoke</button>
+            </form>
+          </td>
+        </tr>
+      {% endfor %}
+    </table>
+  {% else %}
+    <div class="card"><em>Nobody but the owner currently has access.</em></div>
+  {% endif %}
+
+  {% if file.mechanism == "tree" and branches %}
+    <h2>Branch keys</h2>
+    <table>
+      <tr><th>Branch</th><th>Key fingerprint</th></tr>
+      {% for name, fp in branches.items %}<tr><td class="mono">{{ name }}</td><td class="mono">{{ fp }}</td></tr>{% endfor %}
+    </table>
+  {% endif %}
+
+  <h2>Share with someone new</h2>
+  <form method="post">
+    {% csrf_token %}
+    <input type="hidden" name="action" value="share">
+    <label for="username">User</label>
+    <select name="username" id="username">
+      {% for candidate in candidates %}<option value="{{ candidate }}">{{ candidate }}</option>{% endfor %}
+    </select>
+    <button type="submit">Share</button>
+  </form>
+
+  {% if file.mechanism == "pre" %}
+    <p class="note">
+      Sharing a proxy-re-encrypted file stores one <em>kfrag</em> and re-encrypts
+      nothing — the file, its DEK and everyone else's access are untouched.
+      Revoking is the mirror image: it deletes that one row and performs
+      <strong>zero</strong> cryptographic operations, so no device simulation is
+      involved and this page shows no demonstration banner.
+    </p>
+  {% else %}
+    <p class="note">
+      The <code>{{ file.mechanism }}</code> mechanism fixes its recipients at upload
+      time — there is no incremental share step in this backend. Proxy re-encryption
+      is the mechanism that makes sharing cheap and additive.
+    </p>
+  {% endif %}
+
+  {% if result and result.kind == "revoke" %}
+    <h2>What that revocation actually did</h2>
+    <div class="card">
+      <p>Revoked <strong>{{ result.username }}</strong> under the
+         <span class="pill">{{ result.mechanism }}</span> mechanism.</p>
+      <p><strong>Cryptographic work:</strong> {{ result.crypto_note }}</p>
+
+      <table>
+        <tr><th>Stored ciphertext</th><th>Before</th><th>After</th><th>Result</th></tr>
+        <tr>
+          <td>SHA-256 prefix</td>
+          <td class="mono">{{ result.blob_before }}</td>
+          <td class="mono">{{ result.blob_after }}</td>
+          <td>{% if result.blob_changed %}<span class="rotated">re-encrypted</span>
+              {% else %}<span class="unchanged">untouched</span>{% endif %}</td>
+        </tr>
+      </table>
+
+      {% if result.branches %}
+        <h2>Branch keys — which rotated, which did not</h2>
+        <table>
+          <tr><th>Branch</th><th>Before</th><th>After</th><th>Result</th></tr>
+          {% for branch in result.branches %}
+            <tr>
+              <td class="mono">{{ branch.name }}</td>
+              <td class="mono">{{ branch.before }}</td>
+              <td class="mono">{{ branch.after }}</td>
+              <td>{% if branch.rotated %}<span class="rotated">rotated</span>
+                  {% else %}<span class="unchanged">untouched</span>{% endif %}</td>
+            </tr>
+          {% endfor %}
+        </table>
+        <p class="note">
+          Only the revoked member's branch is rotated. Everyone under the other
+          branch keeps the key they already had — that is what makes the tree's
+          revocation cost grow with the tree's <em>depth</em> rather than with the
+          number of members.
+        </p>
+      {% endif %}
+
+      {% include "console/_wire.html" with exchanges=result.exchanges %}
+    </div>
+  {% endif %}
+{% endblock %}

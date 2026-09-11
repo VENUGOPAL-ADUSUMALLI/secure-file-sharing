@@ -1,0 +1,44 @@
+{% extends "console/base.html" %}
+{% block title %}Files — E2EE Vault Console{% endblock %}
+{% block content %}
+  <h1>Files</h1>
+  <p class="sub">
+    Everything uploaded, under all three revocation mechanisms.
+    {{ user_count }} registered user{{ user_count|pluralize }}.
+  </p>
+
+  {% if files %}
+    <table>
+      <tr>
+        <th>File</th><th>Mechanism</th><th>Owner</th>
+        <th>Members with access</th><th>Ciphertext</th>
+      </tr>
+      {% for entry in files %}
+        <tr>
+          <td><a href="{% url 'console:file-detail' entry.summary.file_id %}">{{ entry.summary.file_id }}</a></td>
+          <td><span class="pill">{{ entry.label }}</span></td>
+          <td>{{ entry.summary.owner }}</td>
+          <td>
+            {% if entry.members %}{{ entry.members|join:", " }}
+            {% else %}<em>owner only</em>{% endif %}
+          </td>
+          <td class="mono" title="SHA-256 prefix of the stored blob">{{ entry.blob }}</td>
+        </tr>
+      {% endfor %}
+    </table>
+    <p class="note">
+      The <strong>Ciphertext</strong> column is a hash of the encrypted blob on disk.
+      Watch it after a revocation: naive and tree re-encrypt the file so it changes,
+      while proxy re-encryption leaves it byte-for-byte identical.
+    </p>
+  {% else %}
+    <div class="card">
+      <p>No files yet. <a href="{% url 'console:upload' %}">Upload one</a> to begin.</p>
+    </div>
+  {% endif %}
+
+  <p class="note">
+    This page reads metadata only — no file is decrypted to render it, which is
+    why it carries neither warning banner.
+  </p>
+{% endblock %}

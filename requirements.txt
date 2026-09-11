@@ -1,1 +1,16 @@
+# NOTE: this project now targets PYTHON 3.11.
+# umbral-pre (the PRE mechanism) builds against pyo3 0.18, which supports
+# CPython <= 3.11, and it publishes no macOS arm64 wheel -- so on Apple Silicon
+# it is compiled from source and needs a Rust toolchain (https://rustup.rs).
+# That version ceiling is also why Django is pinned below 6.0 (Django 6.x
+# requires Python >= 3.12). See BACKEND.md section 7.
+
+# Core crypto used by file_crypto.py / users.py (pre-existing)
 cryptography==50.0.1
+
+# Proxy re-encryption, mechanism 3 (pre_sharing.py)
+umbral-pre==0.11.0
+
+# Django REST backend that wraps those modules (see BACKEND.md)
+Django==5.2.17
+djangorestframework==3.18.1

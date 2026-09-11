@@ -1,0 +1,66 @@
+{% extends "console/base.html" %}
+{% block title %}View as user — E2EE Vault Console{% endblock %}
+{% block content %}
+  <h1>View a file as a user</h1>
+  <p class="sub">
+    Runs the real client scripts — <code>recipient_client.py</code>, or
+    <code>pre_recipient_client.py</code> for proxy re-encryption.
+  </p>
+
+  <form method="post">
+    {% csrf_token %}
+    <label for="file_id">File</label>
+    <select name="file_id" id="file_id">
+      <option value="">— pick a file —</option>
+      {% for summary in files %}
+        <option value="{{ summary.file_id }}" {% if summary.file_id == selected_id %}selected{% endif %}>
+          {{ summary.file_id }} ({{ summary.mechanism }})
+        </option>
+      {% endfor %}
+    </select>
+
+    <label for="as_user">Act as</label>
+    <select name="as_user" id="as_user">
+      <option value="">— pick a user —</option>
+      {% for candidate in candidates %}
+        <option value="{{ candidate }}" {% if candidate == as_user %}selected{% endif %}>{{ candidate }}</option>
+      {% endfor %}
+    </select>
+
+    <button type="submit">Attempt to read</button>
+  </form>
+
+  {% if outcome %}
+    {% if outcome.state == "allowed" %}
+      <div class="allowed">
+        <strong>Decrypted successfully</strong> — {{ outcome.size }} bytes, decrypted in this
+        process using {{ as_user }}'s own key.
+        <pre class="content">{{ outcome.content }}</pre>
+      </div>
+    {% elif outcome.state == "denied" %}
+      <div class="denied">
+        <strong>Access Denied</strong> — this user has been revoked.
+        <p style="margin:8px 0 0">{{ outcome.detail }}</p>
+      </div>
+    {% else %}
+      <div class="denied">
+        <strong>Error</strong>
+        <p style="margin:8px 0 0" class="mono">{{ outcome.detail }}</p>
+      </div>
+    {% endif %}
+
+    {% include "console/_wire.html" %}
+
+    <p class="note">
+      Note what did <em>not</em> cross the wire: no plaintext, in either direction.
+      The server returned ciphertext plus this user's own key material, and the
+      decryption happened here.
+    </p>
+  {% endif %}
+
+  <p class="note">
+    Want to see the contrast? The
+    <a href="{% url 'console:view-as-shortcut' %}?file_id={{ selected_id|urlencode }}&amp;as_user={{ as_user|urlencode }}">demo-shortcut version of this page</a>
+    asks the server to decrypt instead — and is marked with a different, red banner.
+  </p>
+{% endblock %}

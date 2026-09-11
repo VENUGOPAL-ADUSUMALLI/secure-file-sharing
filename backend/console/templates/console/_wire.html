@@ -1,0 +1,10 @@
+{% comment %}Shows what actually crossed the simulated wire.{% endcomment %}
+{% if exchanges %}
+  <h2>What crossed the wire</h2>
+  <table class="wire">
+    <tr><th>Method</th><th>Path</th><th>Status</th></tr>
+    {% for method, path, status in exchanges %}
+      <tr><td class="mono">{{ method }}</td><td class="mono">{{ path }}</td><td>{{ status }}</td></tr>
+    {% endfor %}
+  </table>
+{% endif %}

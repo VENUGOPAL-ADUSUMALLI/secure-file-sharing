@@ -2,10 +2,11 @@
 benchmark.py
 
 Compares the cost of REVOKING ONE PERSON under:
-1. Naive full re-encryption (rewrap for every remaining user)
-2. Hierarchical key tree (rewrap only along the revoked person's path)
+1. Naive full re-encryption (rewrap for every remaining user)      O(n)
+2. Hierarchical key tree (rewrap only along the revoked person's path)  O(log n)
+3. Proxy re-encryption (delete one kfrag)                          O(1)
 
-across increasing group sizes, to show how the two mechanisms scale.
+across increasing group sizes, to show how the three mechanisms scale.
 
 Simplification for this benchmark: we use AES key generation to simulate
 each "wrap" operation (instead of the RSA wrapping from users.py). This is
@@ -77,12 +78,53 @@ def tree_revoke_cost(n_users, plaintext):
     return elapsed, len(chain)
 
 
+def pre_revoke_cost(n_remaining):
+    """Cost of revoking one person under proxy re-encryption.
+
+    This function looks almost empty, and that is the finding, not a shortcut.
+
+    Under PRE the server holds one re-encryption key fragment (kfrag) per
+    recipient.  Revoking someone means deleting theirs.  The file is not
+    re-encrypted, no new DEK is minted, and nobody else's key material is
+    touched -- so there is genuinely nothing to measure except the deletion
+    itself.  See pre_sharing.revoke() and services.pre_revoke(), both of which
+    perform zero cryptographic operations (enforced by tests that patch every
+    crypto entry point and assert none is called).
+
+    `n_remaining` is accepted only to match the signatures of the other two
+    cost functions, and to make the point that the result does not depend on
+    it.  We build a grants dict of that size first so the pop() is measured
+    against a realistically sized structure.
+    """
+    grants = {f"user{i}": b"kfrag-placeholder" for i in range(n_remaining + 1)}
+
+    start = time.perf_counter()
+    grants.pop("user0")          # <- the entire revocation
+    elapsed = time.perf_counter() - start
+
+    return elapsed, 0            # 0 wrap/encrypt operations, always
+
+
 if __name__ == "__main__":
     content = b"Quarterly financial report - confidential." * 50  # a slightly bigger file
     group_sizes = [5, 20, 50, 100, 500, 1000]
 
-    print(f"{'Group size':>10} | {'Naive (ms)':>10} | {'Naive ops':>9} | {'Tree (ms)':>9} | {'Tree ops':>8}")
+    header = (f"{'Group size':>10} | {'Naive (ms)':>10} | {'Naive ops':>9} | "
+              f"{'Tree (ms)':>9} | {'Tree ops':>8} | {'PRE (ms)':>9} | {'PRE ops':>7}")
+    print(header)
+    print("-" * len(header))
     for n in group_sizes:
         naive_time, naive_ops = naive_revoke_cost(n - 1, content)
         tree_time, tree_ops = tree_revoke_cost(n, content)
-        print(f"{n:>10} | {naive_time*1000:>10.3f} | {naive_ops:>9} | {tree_time*1000:>9.3f} | {tree_ops:>8}")
+        pre_time, pre_ops = pre_revoke_cost(n - 1)
+        print(f"{n:>10} | {naive_time*1000:>10.3f} | {naive_ops:>9} | "
+              f"{tree_time*1000:>9.3f} | {tree_ops:>8} | {pre_time*1000:>9.6f} | {pre_ops:>7}")
+
+    print()
+    print("ops = number of encrypt/wrap operations the revocation had to perform.")
+    print("Naive grows with the group, the tree grows with its depth, and PRE is")
+    print("flat at zero: it deletes one kfrag and re-encrypts nothing.")
+    print()
+    print("The tradeoff PRE makes in exchange is NOT visible in this table --")
+    print("see BACKEND.md section 7: sharing requires the owner online to mint a")
+    print("kfrag, and the proxy is semi-trusted (it must actually delete).")

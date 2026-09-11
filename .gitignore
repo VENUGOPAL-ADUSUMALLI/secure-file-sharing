@@ -12,3 +12,7 @@ venv/
 
 # OS
 .DS_Store
+
+# Django backend
+backend/db.sqlite3
+backend/media/

@@ -1,0 +1,95 @@
+{% extends "console/base.html" %}
+{% block title %}Mechanisms — E2EE Vault Console{% endblock %}
+{% block content %}
+  <h1>What revocation costs, per mechanism</h1>
+  <p class="sub">Explanatory framing taken from BACKEND.md §5 and §7 so the docs and this page cannot drift apart.</p>
+
+  <div class="tabs">
+    {% for key, label in labels.items %}
+      <a href="?m={{ key }}" class="{% if active == key %}on{% endif %}">{{ label }}</a>
+    {% endfor %}
+  </div>
+
+  <table>
+    <tr><th></th><th>naive</th><th>tree</th><th>PRE</th></tr>
+    <tr><td>Keys stored per file</td><td>one per recipient</td><td>one per branch</td><td>one capsule + one kfrag per recipient</td></tr>
+    <tr><td>Revoke: re-encrypt file?</td><td>yes</td><td>yes</td><td><span class="unchanged">no</span></td></tr>
+    <tr><td>Revoke: new DEK?</td><td>yes</td><td>yes</td><td><span class="unchanged">no</span></td></tr>
+    <tr><td>Revoke: others' keys change?</td><td>all of them</td><td>everyone on the branch</td><td><span class="unchanged">none</span></td></tr>
+    <tr><td>Revoke cost</td><td>O(n)</td><td>O(log n)</td><td><strong>O(1)</strong></td></tr>
+    <tr><td>Crypto ops on revoke</td><td>1 + n</td><td>3</td><td><strong>0</strong></td></tr>
+  </table>
+
+  {% if active == "naive" %}
+    <h2>Naive re-encryption</h2>
+    <div class="card">
+      <p>Revoking one person means minting a new DEK, re-encrypting the whole file, and
+         re-wrapping that DEK for <em>every</em> surviving recipient. The cost grows with
+         the size of the group.</p>
+      <p>The real flow runs on the owner's device: <code>owner_client.py</code> fetches the
+         ciphertext plus its own wrapped key, decrypts locally, re-encrypts locally, and
+         commits only ciphertext and wrapped keys. The server never receives plaintext.</p>
+    </div>
+  {% elif active == "tree" %}
+    <h2>Key tree</h2>
+    <div class="card">
+      <p>Members sit under branches. Revoking one person rotates <strong>only their
+         branch key</strong> and re-wraps the new DEK once per branch — three wrap
+         operations regardless of how many people sit under it. Members of the other
+         branch keep the key they already had.</p>
+      <p>Because <code>key_tree.revoke_bob()</code> hardcodes both the user removed and
+         the branch rotated, only <code>bob</code> can be revoked from a tree file.</p>
+    </div>
+    <h2>Live tree files — current branch keys</h2>
+    {% if tree_files %}
+      {% for entry in tree_files %}
+        <div class="card">
+          <p><strong>{{ entry.file_id }}</strong> — authorized: <span class="mono">{{ entry.authorized|join:", " }}</span></p>
+          <table>
+            <tr><th>Branch</th><th>Key fingerprint</th></tr>
+            {% for name, fp in entry.branches.items %}<tr><td class="mono">{{ name }}</td><td class="mono">{{ fp }}</td></tr>{% endfor %}
+          </table>
+        </div>
+      {% endfor %}
+      <p class="note">Revoke <code>bob</code> from a tree file and come back: <code>n1</code>'s
+        fingerprint will have changed and <code>n2</code>'s will not. The file's own page shows
+        that before/after comparison directly after the revocation.</p>
+    {% else %}
+      <div class="card"><em>No tree files uploaded yet.</em></div>
+    {% endif %}
+  {% else %}
+    <h2>Proxy re-encryption</h2>
+    <div class="card">
+      <p>The DEK is encrypted <strong>once</strong> under the owner's Umbral public key,
+         producing a capsule that is never rewritten. Each recipient gets a
+         <em>kfrag</em>: a transformation key that lets the server turn that capsule into
+         something only they can open, without the server ever learning the DEK.</p>
+      <p><strong>Revoking deletes the kfrag. That is the entire operation.</strong> No new
+         DEK, no re-encryption, no change to anybody else's key material — enforced by a
+         test that patches every crypto entry point and asserts none is called.</p>
+      <p>The trade: sharing needs the owner online to mint a kfrag, and the proxy is
+         <em>semi-trusted</em> — revocation works only because the server actually deletes
+         the kfrag. A dishonest proxy that kept it could keep re-enabling a revoked user,
+         though still without ever learning the DEK. See BACKEND.md §7.</p>
+    </div>
+    <h2>Live PRE files</h2>
+    {% if pre_files %}
+      <table>
+        <tr><th>File</th><th>Ciphertext</th><th>Stored kfrags</th></tr>
+        {% for entry in pre_files %}
+          <tr>
+            <td>{{ entry.file_id }}</td>
+            <td class="mono">{{ entry.blob }}</td>
+            <td>{% if entry.grants %}{{ entry.grants|join:", " }}{% else %}<em>none</em>{% endif %}</td>
+          </tr>
+        {% endfor %}
+      </table>
+      <p class="note">Revoke someone and watch the <strong>Ciphertext</strong> column: it
+        does not change. That is the claim, visible directly.</p>
+    {% else %}
+      <div class="card"><em>No PRE files uploaded yet.</em></div>
+    {% endif %}
+  {% endif %}
+
+  <p class="note">This page is read-only and decrypts nothing, which is why it carries neither banner.</p>
+{% endblock %}
