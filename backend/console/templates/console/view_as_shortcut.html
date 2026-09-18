@@ -34,7 +34,12 @@
     {% if outcome.state == "allowed" %}
       <div class="allowed">
         <strong>Server returned plaintext</strong>
-        <pre class="content">{{ outcome.content }}</pre>
+        {% if outcome.image_src %}
+          <img class="content" src="{{ outcome.image_src }}"
+               alt="plaintext contents of {{ file.file_id }}">
+        {% else %}
+          <pre class="content">{{ outcome.content }}</pre>
+        {% endif %}
         <p style="margin:8px 0 0"><em>{{ outcome.warning }}</em></p>
       </div>
     {% elif outcome.state == "denied" %}

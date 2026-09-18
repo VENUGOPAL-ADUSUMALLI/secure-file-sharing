@@ -245,7 +245,17 @@ def _persist_server(file: File, server: Server) -> None:
 
 
 def naive_upload(file_id: str, owner: str, plaintext: bytes, recipients: list[str]) -> File:
-    """POST /api/naive/upload/ -> delegates to naive_revocation.upload_and_share."""
+    """POST /api/naive/upload/ -> delegates to naive_revocation.upload_and_share.
+
+    The owner is always wrapped for, whether or not they were listed as a
+    recipient.  Revocation in this mechanism is a CLIENT-side operation:
+    owner_client.revoke_naive() has to unwrap the DEK with the owner's own key
+    before it can re-encrypt under a new one.  An owner holding no key could
+    therefore never revoke anybody -- and could not read their own file either.
+    pre_upload() already seals the DEK under the owner's key for exactly this
+    reason; this keeps the naive mechanism consistent with it.
+    """
+    recipients = list(dict.fromkeys([owner, *recipients]))
     recipient_users = require_users(recipients)
 
     server = Server()
@@ -332,6 +342,10 @@ def naive_commit_revoke(
     """
     if owner != file.owner_username:
         raise VaultError(f"only the owner ('{file.owner_username}') may commit a revocation")
+    if revoked == file.owner_username:
+        raise VaultError(
+            f"'{revoked}' owns '{file.file_id}' -- an owner cannot be revoked from "
+            f"their own file (it would leave the file unreadable and unrevocable)")
 
     current = {r.recipient_username for r in file.wrapped_keys.all() if r.recipient_username}
     if revoked not in current:

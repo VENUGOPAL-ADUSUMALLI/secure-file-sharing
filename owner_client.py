@@ -239,6 +239,12 @@ def revoke_naive(file_id: str, owner_username: str, revoke_username: str,
     """Revoke `revoke_username` from a naive file, entirely on this machine."""
     transport = transport or HttpTransport()
 
+    # Checked before anything else: revoking ourselves would throw away the one
+    # key this whole flow depends on. The server refuses it too.
+    if revoke_username == owner_username:
+        raise OwnerClientError(
+            f"'{owner_username}' owns '{file_id}' and cannot be revoked from it")
+
     # --- step 1: fetch our own key material --------------------------------
     payload = fetch_current_file(file_id, owner_username, "naive", transport=transport)
     blob = base64.b64decode(payload["blob_b64"])

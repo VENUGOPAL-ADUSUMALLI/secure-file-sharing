@@ -14,15 +14,20 @@
       <tr><th>User</th><th>Read as them</th><th></th></tr>
       {% for member in members %}
         <tr>
-          <td>{{ member }}</td>
+          <td>{{ member }}{% if member == summary.owner %} <span class="note">(owner)</span>{% endif %}</td>
           <td><a href="{% url 'console:view-as' %}?file_id={{ file.file_id|urlencode }}&amp;as_user={{ member|urlencode }}">view as {{ member }}</a></td>
           <td>
-            <form method="post" style="border:0;padding:0;margin:0;background:none">
-              {% csrf_token %}
-              <input type="hidden" name="action" value="revoke">
-              <input type="hidden" name="username" value="{{ member }}">
-              <button class="danger small" type="submit">Revoke</button>
-            </form>
+            {% if member == summary.owner %}
+              {# An owner holds the key the revocation flow itself needs. #}
+              <span class="note">cannot be revoked</span>
+            {% else %}
+              <form method="post" style="border:0;padding:0;margin:0;background:none">
+                {% csrf_token %}
+                <input type="hidden" name="action" value="revoke">
+                <input type="hidden" name="username" value="{{ member }}">
+                <button class="danger small" type="submit">Revoke</button>
+              </form>
+            {% endif %}
           </td>
         </tr>
       {% endfor %}

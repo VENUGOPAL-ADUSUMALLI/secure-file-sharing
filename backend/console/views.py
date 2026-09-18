@@ -27,6 +27,7 @@ these. A view that sets neither performs neither -- see console/tests.py,
 which asserts that page-by-page.
 """
 
+import base64
 import hashlib
 
 from django.contrib import messages
@@ -111,6 +112,50 @@ def _candidate_users(file=None):
 def _reader_for(file):
     """Which client script reads this mechanism."""
     return pre_recipient_client if file.mechanism == File.PRE else recipient_client
+
+
+def _image_mime(data):
+    """Sniff a browser-renderable image type from the decrypted bytes.
+
+    Sniffed rather than looked up: the vault stores no content type. A file_id
+    is just a name the uploader chose, and the ciphertext carries nothing but
+    ciphertext -- so the only place the format can come from is the plaintext
+    itself, which exists solely at this point in the flow.
+    """
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _rendered(plaintext):
+    """Describe decrypted bytes for the result panel: text, image, or neither.
+
+    Every branch returns bytes that were already decrypted -- this decides how
+    to SHOW them, never whether the read was allowed. Access was settled by the
+    cryptography before we got here.
+    """
+    try:
+        return {"content": plaintext.decode()}
+    except UnicodeDecodeError:
+        pass
+
+    mime = _image_mime(plaintext)
+    if mime is None:
+        return {"content": f"<{len(plaintext)} bytes of binary content>"}
+
+    # Inlined as a data URI on purpose: serving it from a URL would mean the
+    # server holding decrypted bytes for a second request to fetch, which is
+    # the exact property these pages exist to demonstrate the absence of.
+    return {
+        "image_src": f"data:{mime};base64,{base64.b64encode(plaintext).decode()}",
+        "image_mime": mime,
+    }
 
 
 # ===========================================================================
@@ -360,11 +405,8 @@ def view_as(request):
                               f"never shared with '{file.file_id}'.",
                 }
             else:
-                try:
-                    body = plaintext.decode()
-                except UnicodeDecodeError:
-                    body = f"<{len(plaintext)} bytes of binary content>"
-                outcome = {"state": "allowed", "content": body, "size": len(plaintext)}
+                outcome = {"state": "allowed", "size": len(plaintext),
+                           **_rendered(plaintext)}
 
     return render(request, "console/view_as.html", {
         "files": files,
@@ -400,8 +442,12 @@ def view_as_shortcut(request):
             f"/api/{file.mechanism}/demo-download-shortcut/{file.file_id}/",
             {"as_user": as_user})
         if status == 200:
-            outcome = {"state": "allowed", "content": body.get("content_utf8"),
-                       "warning": body.get("warning")}
+            # content_b64, not content_utf8: the endpoint sets the latter to
+            # None for anything that is not valid UTF-8, and rendering an image
+            # needs the raw bytes anyway.
+            plaintext = base64.b64decode(body.get("content_b64", ""))
+            outcome = {"state": "allowed", "warning": body.get("warning"),
+                       **_rendered(plaintext)}
         elif status == 403:
             outcome = {"state": "denied",
                        "detail": f"Access Denied - {body.get('detail', 'no valid key')}"}

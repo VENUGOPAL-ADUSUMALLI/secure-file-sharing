@@ -35,7 +35,14 @@
       <div class="allowed">
         <strong>Decrypted successfully</strong> — {{ outcome.size }} bytes, decrypted in this
         process using {{ as_user }}'s own key.
-        <pre class="content">{{ outcome.content }}</pre>
+        {% if outcome.image_src %}
+          <img class="content" src="{{ outcome.image_src }}"
+               alt="decrypted contents of {{ file.file_id }}">
+          <p class="note">{{ outcome.image_mime }}, rendered from the bytes this page
+            decrypted — the server never sent this image in readable form.</p>
+        {% else %}
+          <pre class="content">{{ outcome.content }}</pre>
+        {% endif %}
       </div>
     {% elif outcome.state == "denied" %}
       <div class="denied">
