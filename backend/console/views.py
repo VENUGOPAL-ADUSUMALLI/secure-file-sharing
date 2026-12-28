@@ -4,7 +4,9 @@ Demonstration console: server-rendered pages over the existing vault API.
 This module contains NO cryptography.  Every operation is delegated to code
 that already exists and is unmodified:
 
-    uploads   -> POST /api/<mechanism>/upload/   (the same path the tests use)
+    uploads   -> owner_client.upload(...)        (encrypts as the owner, then POSTs
+                                                  ciphertext to /api/<mechanism>/upload/)
+    shares    -> owner_client.share(...)         (naive: one wrapped key; pre: one kfrag)
     revokes   -> owner_client.revoke(...)        (naive/tree) or /api/pre/revoke/
     reads     -> recipient_client.download(...) / pre_recipient_client.download(...)
     metadata  -> vault.views._file_summary(...)
@@ -22,9 +24,9 @@ Two banners, visually distinct, defined in templates/console/_banner_*.html:
       Shown on pages that call a /api/*/demo-*-shortcut/ endpoint, where the
       server genuinely decrypts and hands back plaintext.
 
-Every view below that causes a decrypt or a re-encrypt sets exactly one of
-these. A view that sets neither performs neither -- see console/tests.py,
-which asserts that page-by-page.
+Every view below that causes an encrypt, a decrypt or a re-encrypt, or that
+uses a user's private key, sets exactly one of these. A view that sets neither
+does none of that -- see console/tests.py, which asserts that page-by-page.
 """
 
 import base64
@@ -193,11 +195,17 @@ def dashboard(request):
 def upload(request):
     """Upload a file under a chosen mechanism, with optional initial recipients.
 
-    Posts multipart to the same /api/<mechanism>/upload/ endpoint the tests
-    use. No decryption happens here, so neither banner applies. Upload *is*
-    plaintext-in by design (BACKEND.md section 5a) -- the page says so in body
-    text rather than in a banner, so the two banners keep their exact meanings.
+    Runs owner_client.upload() in this process: the file is encrypted and its
+    DEK wrapped (or sealed) by the same client code the tests drive, and only
+    ciphertext and wrapped keys are POSTed to /api/<mechanism>/upload/.  The
+    vault API never receives the plaintext.
+
+    This page therefore simulates the OWNER'S device, and carries the
+    DEMONSTRATION MODE banner: the browser hands the file to this console
+    process, which stands in for the owner's local app.  In a real deployment
+    that encryption would happen on the owner's own machine.
     """
+    owner = ""
     if request.method == "POST":
         mechanism = request.POST.get("mechanism", File.NAIVE)
         upload_file = request.FILES.get("file")
@@ -208,27 +216,26 @@ def upload(request):
 
         if not upload_file or not owner:
             messages.error(request, "A file and an owner are both required.")
+        elif File.objects.filter(file_id=file_id).exists():
+            messages.error(request, f"Upload failed: file_id '{file_id}' already exists.")
         else:
             transport = InProcessTransport(request)
-            payload = {
-                "file": upload_file,
-                "file_id": file_id,
-                "owner": owner,
-                "recipients": ",".join(recipients) if recipients else "",
-            }
-            if mechanism == File.PRE and not recipients:
-                payload.pop("recipients")   # PRE allows an empty recipient list
-
-            status, body = transport.post_multipart(f"/api/{mechanism}/upload/", payload)
-            if status == 201:
+            try:
+                # The real client-side flow: encrypt locally -> POST ciphertext.
+                owner_client.upload(mechanism, file_id, owner, upload_file.read(),
+                                    recipients, transport=transport)
+            except owner_client.OwnerClientError as exc:
+                messages.error(request, f"Upload failed: {exc}")
+            else:
                 messages.success(request, f"Uploaded '{file_id}' under the {mechanism} mechanism.")
                 return redirect(reverse("console:file-detail", args=[file_id]))
-            messages.error(request, f"Upload failed ({status}): {body.get('detail', body)}")
 
     return render(request, "console/upload.html", {
         "mechanisms": [(key, MECHANISM_LABELS[key]) for key in MECHANISM_LABELS],
         "users": sorted(UserAccount.objects.values_list("username", flat=True)),
         "tree_members": sorted(key_tree.known_paths),
+        "banner": BANNER_DEMO_MODE,
+        "banner_user": owner or "the owner",
     })
 
 
@@ -241,12 +248,15 @@ def file_detail(request, file_id):
     """Members, share controls, and a Revoke button per member.
 
     Revoking a naive/tree file runs owner_client.revoke() in this process --
-    fetch -> local re-encrypt -> commit -- so this page carries the
-    DEMONSTRATION MODE banner whenever that is what its buttons will do.
+    fetch -> local re-encrypt -> commit.  Sharing a naive or PRE file runs
+    owner_client.share() in this process -- it uses the owner's own private
+    key to wrap the DEK for one more person, or to mint a kfrag.  Every
+    mechanism has at least one such control, so this page always carries the
+    DEMONSTRATION MODE banner.
 
-    Revoking a PRE file calls /api/pre/revoke/, which performs no cryptography
-    at all (it deletes one row), so no simulation is involved and no banner is
-    needed. The page says that explicitly in body text instead.
+    Revoking a PRE file is the exception among the controls: it calls
+    /api/pre/revoke/, which performs no cryptography at all (it deletes one
+    row).  The page says that explicitly in body text.
     """
     file = _get_file(file_id)
     result = None
@@ -264,9 +274,10 @@ def file_detail(request, file_id):
             return redirect(reverse("console:file-detail", args=[file_id]))
         file.refresh_from_db()
 
-    # The banner is about what this page's controls DO, so it is shown for the
-    # mechanisms whose revoke button simulates the owner's device.
-    banner = BANNER_DEMO_MODE if file.mechanism in (File.NAIVE, File.TREE) else None
+    # The banner is about what this page's controls DO. Each mechanism has a
+    # control that runs the owner's client code here: revoke (naive, tree) and
+    # share (naive, pre) both simulate the owner's device.
+    banner = BANNER_DEMO_MODE
 
     return render(request, "console/file_detail.html", {
         "file": file,
@@ -340,29 +351,57 @@ def _do_revoke(request, file, username):
 
 
 def _do_share(request, file, username):
-    """Add a recipient. Only the PRE mechanism supports this after upload."""
+    """Add a recipient after upload, by running the owner's client code here.
+
+    naive -> owner_client.share_naive: unwrap the DEK, wrap it for one more key.
+    pre   -> owner_client.share_pre:   mint a kfrag with the owner's secret key.
+    tree  -> not possible: key_tree.py has no join operation.
+    """
     if not username:
         messages.error(request, "Pick a user to share with.")
         return None
 
-    if file.mechanism != File.PRE:
+    if file.mechanism == File.TREE:
         messages.error(
             request,
-            f"The {file.mechanism} mechanism has no incremental share step in this "
-            f"backend -- recipients are fixed at upload time. Proxy re-encryption "
-            f"is the mechanism that makes sharing cheap and additive.")
+            "The tree mechanism has no incremental share step in this backend -- "
+            "members are fixed at upload time, because key_tree.py has no join "
+            "operation. Naive and proxy re-encryption files can be shared after upload.")
         return None
 
+    blob_before = _blob_fingerprint(file)
     transport = InProcessTransport(request)
-    status, body = transport.post_json("/api/pre/share/", {
-        "file_id": file.file_id, "owner": file.owner_username, "recipient": username,
-    })
-    if status != 201:
-        messages.error(request, f"Share failed ({status}): {body.get('detail', body)}")
+    try:
+        owner_client.share(file.file_id, file.owner_username, username,
+                           file.mechanism, transport=transport)
+    except owner_client.OwnerClientError as exc:
+        messages.error(request, f"Share failed: {exc}")
         return None
 
-    messages.success(request, f"Shared with '{username}' -- one kfrag stored, nothing re-encrypted.")
-    return {"kind": "share", "username": username, "redirect": True}
+    file.refresh_from_db()
+    if file.mechanism == File.PRE:
+        crypto_note = ("one kfrag minted with the owner's Umbral secret key and stored. "
+                       "The file, its DEK and the capsule are untouched.")
+        messages.success(
+            request, f"Shared with '{username}' -- one kfrag stored, nothing re-encrypted.")
+    else:
+        crypto_note = ("the owner unwrapped the existing DEK and wrapped it for one more "
+                       "public key. The file and everyone else's keys are untouched.")
+        messages.success(
+            request, f"Shared with '{username}' -- one wrapped key stored, nothing re-encrypted.")
+
+    blob_after = _blob_fingerprint(file)
+    return {
+        "kind": "share",
+        "username": username,
+        "mechanism": file.mechanism,
+        "crypto_note": crypto_note,
+        "blob_before": blob_before,
+        "blob_after": blob_after,
+        "blob_changed": blob_before != blob_after,
+        "exchanges": transport.exchanges,
+        "redirect": False,
+    }
 
 
 # ===========================================================================

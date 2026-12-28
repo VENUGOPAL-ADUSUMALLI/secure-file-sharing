@@ -88,7 +88,7 @@ Full test suites:
 
 ```bash
 python -m unittest test_pre_sharing                # 17 tests
-cd backend && python manage.py test                # 124 tests (vault + console)
+cd backend && python manage.py test                # 168 tests (vault + console)
 ```
 
 ---

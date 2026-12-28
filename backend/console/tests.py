@@ -22,7 +22,7 @@ from django.urls import reverse
 
 from console.views import BANNER_DEMO_MODE, BANNER_DEMO_SHORTCUT
 from vault import services
-from vault.models import File, PREGrant
+from vault.models import File, PREGrant, WrappedKey
 
 CONTENT = b"Quarterly financial report - confidential."
 
@@ -54,11 +54,14 @@ class ConsoleTestCase(TestCase):
         self.upload("pre", "pre.txt", "alice", "bob,carol")
 
     def upload(self, mechanism, file_id, owner, recipients):
-        return self.client.post(
-            f"/api/{mechanism}/upload/",
-            {"file": SimpleUploadedFile(file_id, CONTENT),
-             "file_id": file_id, "owner": owner, "recipients": recipients},
-        )
+        """Upload through the real client code, exactly as the console does."""
+        import owner_client
+
+        from console.transport import InProcessTransport
+
+        return owner_client.upload(
+            mechanism, file_id, owner, CONTENT, recipients.split(","),
+            transport=InProcessTransport())
 
     def assertBanner(self, response, expected_tag, forbidden_tag):
         body = response.content.decode()
@@ -154,12 +157,58 @@ class UploadPageTests(ConsoleTestCase):
         self.assertTemplateUsed(response, "console/upload.html")
         self.assertContains(response, "Mechanism")
 
-    def test_shows_no_banner_but_does_disclose_the_plaintext_upload_boundary(self):
+    def test_shows_the_demonstration_banner_because_it_encrypts_as_the_owner(self):
+        """The page runs owner_client.upload() in-process, so it must say so."""
         response = self.client.get(reverse("console:upload"))
 
-        self.assertNoBanner(response)
-        # Disclosed as body text rather than a banner, deliberately.
-        self.assertContains(response, "plaintext file")
+        self.assertBanner(response, DEMO_MODE_TAG, SHORTCUT_TAG)
+        self.assertContains(response, "simulates the owner's local device")
+        # And the body explains what the API does and does not receive.
+        self.assertContains(response, "ciphertext")
+
+    def test_posting_a_file_stores_ciphertext_a_reader_can_decrypt(self):
+        self.client.post(reverse("console:upload"), {
+            "mechanism": "naive", "file": SimpleUploadedFile("new.txt", CONTENT),
+            "file_id": "new.txt", "owner": "alice", "recipients": "bob",
+        })
+
+        file = File.objects.get(file_id="new.txt")
+        self.assertNotIn(b"confidential", services.read_blob(file.storage_path))
+
+        response = self.client.post(reverse("console:view-as"),
+                                    {"file_id": "new.txt", "as_user": "bob"})
+        self.assertContains(response, "Decrypted successfully")
+
+    def test_posting_a_pre_file_shares_with_its_initial_recipients(self):
+        response = self.client.post(reverse("console:upload"), {
+            "mechanism": "pre", "file": SimpleUploadedFile("new-pre.txt", CONTENT),
+            "file_id": "new-pre.txt", "owner": "alice", "recipients": "bob,dave",
+        })
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(
+            sorted(PREGrant.objects.filter(file__file_id="new-pre.txt")
+                   .values_list("recipient_username", flat=True)),
+            ["bob", "dave"])
+
+    def test_a_refused_upload_is_reported_not_swallowed(self):
+        response = self.client.post(reverse("console:upload"), {
+            "mechanism": "naive", "file": SimpleUploadedFile("x.txt", CONTENT),
+            "file_id": "x.txt", "owner": "alice", "recipients": "mallory",
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Upload failed")
+        self.assertFalse(File.objects.filter(file_id="x.txt").exists())
+
+    def test_a_duplicate_file_id_is_reported(self):
+        response = self.client.post(reverse("console:upload"), {
+            "mechanism": "naive", "file": SimpleUploadedFile("naive.txt", CONTENT),
+            "file_id": "naive.txt", "owner": "alice", "recipients": "bob",
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "already exists")
 
     def test_posting_a_file_creates_it_and_redirects(self):
         response = self.client.post(reverse("console:upload"), {
@@ -194,11 +243,13 @@ class FileDetailTests(ConsoleTestCase):
         self.assertEqual(response.status_code, 200)
         self.assertBanner(response, DEMO_MODE_TAG, SHORTCUT_TAG)
 
-    def test_pre_detail_shows_no_banner_because_revoke_runs_no_crypto(self):
+    def test_pre_detail_shows_the_demonstration_banner_because_share_uses_the_owners_key(self):
+        """Revoke runs no crypto, but Share mints a kfrag with alice's secret key."""
         response = self.client.get(reverse("console:file-detail", args=["pre.txt"]))
 
         self.assertEqual(response.status_code, 200)
-        self.assertNoBanner(response)
+        self.assertBanner(response, DEMO_MODE_TAG, SHORTCUT_TAG)
+        # The zero-crypto revoke is still stated, in body text.
         self.assertContains(response, "zero")
 
     def test_lists_members_and_a_revoke_control_for_each(self):
@@ -246,13 +297,38 @@ class FileDetailTests(ConsoleTestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertTrue(PREGrant.objects.filter(recipient_username="dave").exists())
+        self.assertContains(response, "What that share actually did")
+        self.assertContains(response, "untouched")
 
-    def test_share_on_a_naive_file_explains_why_it_cannot(self):
+    def test_naive_share_adds_a_recipient_without_re_encrypting(self):
         response = self.client.post(reverse("console:file-detail", args=["naive.txt"]),
                                     {"action": "share", "username": "dave"})
 
         self.assertEqual(response.status_code, 200)
+        self.assertTrue(WrappedKey.objects.filter(
+            file__file_id="naive.txt", recipient_username="dave").exists())
+        self.assertContains(response, "What that share actually did")
+        self.assertContains(response, "untouched")
+        self.assertNotContains(response, '<span class="rotated">re-encrypted</span>')
+
+        # And the newcomer can genuinely read it.
+        read = self.client.post(reverse("console:view-as"),
+                                {"file_id": "naive.txt", "as_user": "dave"})
+        self.assertContains(read, "Decrypted successfully")
+
+    def test_share_on_a_tree_file_explains_why_it_cannot(self):
+        response = self.client.post(reverse("console:file-detail", args=["tree.txt"]),
+                                    {"action": "share", "username": "dave"})
+
+        self.assertEqual(response.status_code, 200)
         self.assertContains(response, "fixed at upload time")
+
+    def test_a_refused_share_is_reported_not_swallowed(self):
+        response = self.client.post(reverse("console:file-detail", args=["naive.txt"]),
+                                    {"action": "share", "username": "bob"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Share failed")
 
 
 class ViewAsTests(ConsoleTestCase):
@@ -386,6 +462,10 @@ class BannerDisclosureTests(ConsoleTestCase):
             ("POST", reverse("console:view-as-shortcut"), {"file_id": "naive.txt", "as_user": "carol"}),
             ("POST", reverse("console:file-detail", args=["naive.txt"]),
              {"action": "revoke", "username": "carol"}),
+            ("POST", reverse("console:file-detail", args=["naive.txt"]),
+             {"action": "share", "username": "dave"}),
+            ("POST", reverse("console:file-detail", args=["pre.txt"]),
+             {"action": "share", "username": "dave"}),
         ]
 
         plaintext_marker = CONTENT.decode()

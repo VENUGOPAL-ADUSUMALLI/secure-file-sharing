@@ -21,8 +21,8 @@ study-project/
 ├── pre_sharing.py            # NEW  mechanism 3: proxy re-encryption (Umbral)
 ├── test_pre_sharing.py       # NEW  unit tests for it (python -m unittest)
 │
-├── owner_client.py           # NEW  the owner's LOCAL app: revokes access
-│                             #      client-side (decrypt/re-encrypt/re-wrap)
+├── owner_client.py           # NEW  the owner's LOCAL app: uploads, shares and
+│                             #      revokes -- all crypto runs client-side
 ├── recipient_client.py       # NEW  a recipient's LOCAL app: reads a file by
 │                             #      decrypting it client-side
 ├── pre_recipient_client.py   # NEW  same, for PRE files: combines the server's
@@ -87,12 +87,16 @@ python manage.py migrate          # creates db.sqlite3 and the vault tables
 python manage.py runserver 8000   # http://127.0.0.1:8000/api/
 ```
 
-The two client scripts run from the repo root against a live server. They are
-the *real* read and revoke paths; the server never sees plaintext through them:
+The client scripts run from the repo root against a live server. They are the
+*real* upload, share, read and revoke paths; the server never sees plaintext
+through them:
 
 ```bash
-python recipient_client.py <file_id> <username>            # read a file
-python owner_client.py <file_id> <owner> <user-to-revoke>  # revoke access
+python owner_client.py upload <mechanism> <file_id> <owner> <path> [recipients]
+python owner_client.py share  <file_id> <owner> <recipient>     # naive and pre
+python owner_client.py revoke <file_id> <owner> <user-to-revoke>
+python recipient_client.py <file_id> <username>                 # read (naive, tree)
+python pre_recipient_client.py <file_id> <username>             # read (pre)
 ```
 
 Optional, to browse the tables in the Django admin:
@@ -108,7 +112,8 @@ python manage.py createsuperuser  # then visit /admin/
 python -m unittest test_pre_sharing -v
 
 cd backend
-python manage.py test vault            # all 87 tests
+python manage.py test vault            # all 125 API tests
+python manage.py test                  # 168: vault + console
 python manage.py test vault.tests.test_naive_api
 python manage.py test vault.tests.test_key_tree_api
 python manage.py test vault.tests.test_pre_api
@@ -117,9 +122,11 @@ python manage.py test vault -v 2       # per-test names
 
 Tests use `rest_framework.test.APIClient`, run against a throwaway test
 database, and point `MEDIA_ROOT` at a temp directory that is deleted afterwards,
-so nothing leaks into `backend/media/`. Revocation tests additionally drive
-`owner_client.py` / `recipient_client.py` through a transport backed by that
-same `APIClient`, so the shipped client code is what runs.
+so nothing leaks into `backend/media/`. Every upload, share, revocation and
+read drives `owner_client.py` / `recipient_client.py` through a transport
+backed by that same `APIClient`, so the shipped client code is what runs --
+and every request it makes is recorded, which is what lets the tests search
+the wire for plaintext.
 
 The original modules `print()` a lot, so their output is interleaved with the
 runner's. To see just the result:
@@ -138,11 +145,20 @@ python manage.py test vault 2>&1 | grep -vE '^\[(access|upload|revoke)'
 | GET    | `/api/users/`                           | —                                  |
 | GET    | `/api/users/<name>/public-key/`         | the public key directory           |
 | GET    | `/api/files/`                           | —                                  |
-| POST   | `/api/naive/upload/`                    | `upload_and_share`                 |
-| POST   | `/api/tree/upload/`                     | `upload_with_tree`                 |
-| POST   | `/api/pre/upload/`                      | `encrypt_dek_for_owner`            |
-| POST   | `/api/pre/share/`                       | `create_kfrags`                    |
-| POST   | `/api/pre/revoke/`                      | **nothing — it is a DELETE**       |
+
+**Upload and share — the real path** (computed by `owner_client.py`, see §5):
+
+| Method | Path                    | Body (all produced on the owner's machine)                  | Server-side crypto |
+| ------ | ----------------------- | ----------------------------------------------------------- | ------------------ |
+| POST   | `/api/naive/upload/`    | `blob_b64`, `wrapped_keys` (one per recipient)              | none |
+| POST   | `/api/naive/share/`     | `wrapped_key_b64` (the same DEK, for one more public key)   | none |
+| POST   | `/api/tree/upload/`     | `blob_b64`, `wrapped_for_branch`, `branch_keys`, `known_paths` | none |
+| POST   | `/api/pre/upload/`      | `blob_b64`, `capsule_b64`, `dek_ciphertext_b64`, `owner_public_key_b64` | none |
+| POST   | `/api/pre/share/`       | `kfrag_b64`                                                 | signature check with **public** keys |
+| POST   | `/api/pre/revoke/`      | a username                                                  | **none — it is a DELETE** |
+
+None of these accepts a file to encrypt. The old multipart `file` upload is
+gone: posting one now gets a 400.
 
 **Revocation — the real path** (two steps, run by `owner_client.py`):
 
@@ -176,28 +192,33 @@ the fetch endpoint, when the server holds no key for them at all).
 ```bash
 B=http://127.0.0.1:8000/api
 
-for u in Alice Bob Carol; do
+for u in Alice Bob Carol Dave; do
   curl -s -X POST $B/users/ -H 'Content-Type: application/json' -d "{\"username\":\"$u\"}"
 done
 
 echo "Quarterly financial report - confidential." > report.txt
-curl -s -X POST $B/naive/upload/ \
-  -F "file=@report.txt" -F "file_id=report.pdf" \
-  -F "owner=Alice" -F "recipients=Alice,Bob,Carol"
+
+# Upload -- encryption happens on the OWNER'S machine:
+python ../owner_client.py upload naive report.pdf Alice report.txt Alice,Bob,Carol
 
 # Read it -- decryption happens on the RECIPIENT'S machine:
 python ../recipient_client.py report.pdf Bob      # prints the plaintext locally
 
+# Share with one more person later -- one unwrap + one wrap, nothing re-encrypted:
+python ../owner_client.py share report.pdf Alice Dave
+python ../recipient_client.py report.pdf Dave     # readable
+
 # Revoke Bob -- re-encryption happens on the OWNER'S machine:
-python ../owner_client.py report.pdf Alice Bob
+python ../owner_client.py revoke report.pdf Alice Bob
 
 python ../recipient_client.py report.pdf Bob      # DENIED (exit 1)
 python ../recipient_client.py report.pdf Alice    # still readable
 ```
 
-Neither script ever sends plaintext to the server, and the server never returns
+No script ever sends plaintext to the server, and the server never returns
 any. Watch `runserver`'s log while you run them: you will see only
-`GET /api/naive/file/...`, `GET /api/users/*/public-key/` and one
+`GET /api/users/*/public-key/`, `POST /api/naive/upload/`,
+`GET /api/naive/file/...`, `POST /api/naive/share/` and one
 `POST /api/naive/commit-revoke/`.
 
 ### Tree walkthrough
@@ -207,15 +228,16 @@ Tree users are fixed by `key_tree.known_paths`: `alice`, `bob`, `carol`, `dave`
 AES node keys, not RSA keys.
 
 ```bash
-curl -s -X POST $B/tree/upload/ \
-  -F "file=@report.txt" -F "file_id=tree.pdf" \
-  -F "owner=alice" -F "recipients=alice,bob,carol,dave"
+python ../owner_client.py upload tree tree.pdf alice report.txt alice,bob,carol,dave
 
 python ../recipient_client.py tree.pdf bob        # readable
 python ../owner_client.py tree.pdf alice bob      # revoke, client-side
 python ../recipient_client.py tree.pdf bob        # DENIED
 python ../recipient_client.py tree.pdf alice      # still readable
 ```
+
+A tree file cannot be shared after upload: `key_tree.py` has no join operation,
+and `owner_client.py share` says so rather than pretending.
 
 ---
 
@@ -229,20 +251,21 @@ for u in alice bob carol dave; do
   curl -s -X POST $B/users/ -H 'Content-Type: application/json' -d "{\"username\":\"$u\"}"
 done
 
-curl -s -X POST $B/pre/upload/ \
-  -F "file=@report.txt" -F "file_id=pre.pdf" -F "owner=alice"
+# Upload: the DEK is sealed under alice's own key, on alice's machine.
+python ../owner_client.py upload pre pre.pdf alice report.txt
 
-# Share: one kfrag each. The file is NOT re-encrypted.
+# Share: one kfrag each, minted on alice's machine. The file is NOT re-encrypted.
 for u in bob carol dave; do
-  curl -s -X POST $B/pre/share/ -H 'Content-Type: application/json' \
-    -d "{\"file_id\":\"pre.pdf\",\"owner\":\"alice\",\"recipient\":\"$u\"}"
+  python ../owner_client.py share pre.pdf alice $u
 done
 
 python ../pre_recipient_client.py pre.pdf bob      # reads it, decrypting locally
 
 # Revoke: deletes one row. Nothing is re-encrypted.
-curl -s -X POST $B/pre/revoke/ -H 'Content-Type: application/json' \
-  -d '{"file_id":"pre.pdf","owner":"alice","revoke":"bob"}'
+python ../owner_client.py revoke pre.pdf alice bob
+# (equivalently, one request with no crypto on either side:)
+#   curl -s -X POST $B/pre/revoke/ -H 'Content-Type: application/json' \
+#     -d '{"file_id":"pre.pdf","owner":"alice","revoke":"bob"}'
 
 python ../pre_recipient_client.py pre.pdf bob      # DENIED
 python ../pre_recipient_client.py pre.pdf carol    # still readable
@@ -296,47 +319,93 @@ actually changed, and writes the bytes down.
 The old `content_b64` parameter is **gone**. Sending plaintext to the server —
 even as "the client supplied it" — was the problem, not the fix.
 
+### The upload and share protocol
+
+Upload used to be the exception: the server was handed the file and encrypted
+it. It no longer is. `owner_client.py` runs each mechanism's existing upload
+code locally and posts the result, exactly as it already did for revocation:
+
+```
+OWNER'S MACHINE (owner_client.py)                 SERVER
+─────────────────────────────────                 ──────
+                              1. GET /api/users/<name>/public-key/
+                              ◄───────  public keys of the recipients
+new DEK, encrypt the file,
+wrap / seal the DEK
+(upload_and_share, upload_with_tree,
+ encrypt_dek_for_owner run HERE)
+                              2. POST /api/<mech>/upload/
+                              ───────►  ciphertext + wrapped keys / capsule
+                                        server stores them. No crypto runs.
+```
+
+Sharing after upload follows the same shape and re-encrypts nothing:
+
+| Mechanism | What the owner computes locally | What is sent | Cost |
+| --------- | ------------------------------- | ------------ | ---- |
+| naive | unwrap own DEK, wrap it under the newcomer's public key | one wrapped key | 1 unwrap + 1 wrap |
+| tree  | — not supported: `key_tree.py` has no join operation | — | — |
+| PRE   | mint a kfrag with the owner's Umbral secret key | one kfrag | 1 kfrag |
+
+The server's upload and share handlers (`services.*_store_*`) validate and
+write down what they are given. `vault/services.py` no longer imports
+`encrypt_file`, `generate_dek`, `upload_and_share` or `upload_with_tree` at
+all, and tests replay client-built requests with every key loader and cipher
+patched to raise (§6).
+
+Two integrity checks run server-side on PRE requests, both with public data
+only: an upload's `owner_public_key` must be the one registered for the owner,
+and a shared kfrag's signature must verify as a delegation from the file's
+owner to the named recipient. A kfrag minted by someone else, or for someone
+else, is rejected.
+
 ### a) Private keys are persisted — and that is the one remaining simulation
 
 `users.User.__init__` generates a fresh 2048-bit keypair every call. A real
 client app reads its key from local storage and therefore has the same key on
 every run; this project has no separate client process with its own storage, so
 `POST /api/users/` stores the private key as PEM in `UserAccount` and
-`services.load_user()` rebuilds a genuine `users.User` from it.
+`services.load_user()` rebuilds a genuine `users.User` from it. (The key
+directory endpoint derives the RSA public key from that same stored key.)
 
 **What this simulation is:** a stand-in for *a client app remembering its own
 key across requests*. `owner_client.py` and `recipient_client.py` each call
-`load_user()` for exactly one person — whoever is running them — which is the
-moral equivalent of reading `~/.vault/alice.pem`.
+`load_user()` / `load_umbral_secret_key()` for exactly one person — whoever is
+running them — which is the moral equivalent of reading `~/.vault/alice.pem`.
 
 **What it is not:** it is not a claim that the server should hold user keys. In
 a real deployment the private key never leaves the client, and the only change
 needed here would be where `load_user()` reads from.
 
 **What it no longer excuses:** this caveat is about *where a user's own key
-lives*. It is no longer load-bearing for either primary operation:
+lives*. It is not load-bearing for any primary operation:
 
 | Operation | Where the crypto runs | Plaintext on the network? |
 | --------- | --------------------- | ------------------------- |
-| Upload    | client → server receives ciphertext-producing input\* | — |
+| **Upload** | **`owner_client.py`, on the owner's machine** | **never, in either direction** |
+| **Share** | **`owner_client.py`, on the owner's machine** | **never, in either direction** |
 | **Download** | **`recipient_client.py`, on the reader's machine** | **never, in either direction** |
 | **Revocation** | **`owner_client.py`, on the owner's machine** | **never, in either direction** |
 
-\* Upload is the one place the server still takes a plaintext file, because
-there is no client-side upload script — the owner hands the server the bytes to
-encrypt. That is a deliberate scope boundary, not a claim: `POST /api/*/upload/`
-is a plaintext-in endpoint by design here.
+**Upload, share, revocation and download are all end-to-end-correct in the
+primary flow.** The server stores and serves ciphertext, wrapped keys, capsules
+and kfrags; every encryption and every use of a private key happens in the
+client scripts. The only endpoints that still decrypt server-side are
+quarantined behind `demo-` names (see §5b) and are used by exactly one test.
 
-**Both revocation and download are now genuinely end-to-end-correct in the
-primary flow.** The server stores and serves ciphertext and wrapped keys; the
-decryption that used to happen inside a Django view now happens in the client
-scripts. The two endpoints that still decrypt server-side are quarantined
-behind `demo-` names (see §5b) and are used by exactly one test.
+What is still simulated, and what the next phase removes: the client scripts
+read their own private keys out of the server's database, and nothing
+authenticates a caller — `owner` and `as_user` are whatever the request says.
+So today "the server never receives plaintext" is true of the protocol, but
+the server process could still decrypt, because it stores the keys. That is a
+statement about key custody, not about what crosses the wire.
 
-**The remaining documented limitation is tree branch key custody.**
+**The remaining mechanism-specific limitation is tree branch key custody.**
 `key_tree.py` keeps node keys in module globals with no notion of client
-custody, so `TreeState` persists them in the database and the fetch endpoint
-hands a member their own branch key. A server holding branch keys can decrypt
+custody, so the owner's client sends the two branch keys with a tree upload,
+`TreeState` persists them in the database and the fetch endpoint hands a
+member their own branch key. (Only the branch keys: the leaf and root keys
+`key_tree` generates but never uses now stay on the owner's machine.) A server holding branch keys can decrypt
 any tree file, so the tree mechanism is not confidential *against the server*
 the way the naive mechanism's RSA wrapping is — even though, on the tree path
 too, no plaintext crosses the wire. Fixing this would mean redesigning where
@@ -406,10 +475,33 @@ holds another user's private key.
 ## 6. What the tests cover
 
 `vault/tests/test_naive_api.py` and `vault/tests/test_key_tree_api.py`
-(59 tests total) mirror the scenarios in each module's `__main__` demo, driven
-through real requests. **Every revocation test uses `owner_client.py`'s two-step flow and every
-access check uses `recipient_client.py`**, via a transport that wraps DRF's
-`APIClient`, so the client code that ships is the client code under test.
+(83 tests total) mirror the scenarios in each module's `__main__` demo, driven
+through real requests. **Every upload, share and revocation uses
+`owner_client.py` and every access check uses `recipient_client.py`**, via a
+transport that wraps DRF's `APIClient`, so the client code that ships is the
+client code under test.
+
+Client-side upload and share:
+
+* **`test_upload_never_sends_plaintext`** / **`..._the_dek`** — every byte the
+  client sent during an upload is searched for the plaintext, its base64, and
+  the real DEK (recovered out-of-band)
+* **`test_upload_body_carries_only_ciphertext_and_...`** — exact field
+  whitelists for all three upload bodies and both share bodies
+* **`test_the_upload_endpoint_loads_no_private_key_and_runs_no_crypto`** (and
+  its share and tree/PRE siblings) — a client-built request is replayed with
+  every key loader, cipher, wrap/unwrap and kfrag function patched to raise;
+  the endpoint must still return 201, and the stored file must still be
+  readable by a recipient
+* **`test_a_plaintext_file_upload_is_rejected`** — the old multipart `file`
+  upload gets a 400 on all three mechanisms
+* naive share-after-upload: grants access, re-encrypts nothing, leaves every
+  other wrapped key byte-identical, owner-only, no double share, and a user
+  added later can still be revoked
+* a tree file cannot be shared after upload; a tree upload that puts a member
+  on the wrong branch is rejected
+
+Everything that was already covered:
 
 * upload → every recipient gets 200 with the correct plaintext
 * a non-recipient gets 403
@@ -438,9 +530,18 @@ access check uses `recipient_client.py`**, via a transport that wraps DRF's
 * `test_demo_shortcut_not_for_production` — the single test that touches the
   demo endpoint, documenting what it is and asserting it warns about itself
 
-`vault/tests/test_pre_api.py` (28 tests) plus `test_pre_sharing.py` (17 unit
+`vault/tests/test_pre_api.py` (42 tests) plus `test_pre_sharing.py` (17 unit
 tests) cover the PRE mechanism:
 
+* **`test_upload_needs_no_secret_key_even_on_the_client`** — sealing a DEK for
+  yourself uses only the public half of your key
+* **`test_the_share_endpoint_loads_no_secret_key_and_mints_nothing`** — the
+  kfrag is minted outside the server; the endpoint only verifies and stores
+* **`test_a_kfrag_minted_for_someone_else_is_rejected`** /
+  **`..._by_someone_else_...`** — a user cannot grant themselves access by
+  signing their own kfrag, and a kfrag cannot be re-pointed at another recipient
+* an upload claiming someone else's public key, or carrying a garbage capsule,
+  is rejected
 * share → recipient decrypts locally; unshared/revoked users are denied
 * sharing re-encrypts nothing — blob, capsule and encrypted DEK byte-identical
 * **`test_revoke_performs_zero_crypto_operations`** — patches every crypto
@@ -463,7 +564,8 @@ Run them with:
 
 ```bash
 python -m unittest test_pre_sharing     # 17
-cd backend && python manage.py test vault   # 87
+cd backend && python manage.py test vault   # 125
+cd backend && python manage.py test         # 168 (vault + console)
 ```
 
 ---
@@ -480,9 +582,12 @@ is how the DEK is shared and un-shared.
 1. UPLOAD    owner encrypts the DEK under their OWN Umbral public key
              -> (capsule, ciphertext).  Only the owner can open it.
              This pair is written once and NEVER rewritten.
+             Runs on the owner's machine (owner_client.upload_pre).
 
 2. SHARE     owner + recipient's public key -> a kfrag, handed to the server.
              A kfrag is a TRANSFORMATION key, not a decryption key.
+             Minted on the owner's machine (owner_client.share_pre); the
+             server verifies its signature and stores it.
 
 3. READ      server (the PROXY):   capsule + kfrag        -> cfrag
              recipient (locally):  cfrag + own secret key -> DEK
@@ -501,6 +606,8 @@ is how the DEK is shared and un-shared.
 | Revoke: others' keys change? | all of them | everyone on the branch | **none** |
 | Revoke cost | O(n) | O(log n) | **O(1)** |
 | Crypto ops on revoke | 1 + n | 3 | **0** |
+| Share after upload | 1 unwrap + 1 wrap | not supported | 1 kfrag |
+| Share: re-encrypt file? | no | — | no |
 
 `python benchmark.py` prints this as three series; the PRE column is flat zero.
 
@@ -509,9 +616,12 @@ is how the DEK is shared and un-shared.
 PRE's O(1) revocation is real, and it is not free. Three costs:
 
 **1. Sharing requires the owner to be online.** Minting a kfrag needs the
-owner's Umbral *secret* key. A new recipient cannot be added while the owner is
-offline. The key tree does not have this problem: its structure is static, so a
-new member slots into an existing branch without the owner doing anything. If
+owner's Umbral *secret* key, which now genuinely lives only in the owner's
+client flow — so a new recipient cannot be added while the owner is offline.
+(The naive mechanism has the same property: sharing needs the owner to unwrap
+the DEK.) A key tree with a join operation would not have this problem: a new
+member could slot into an existing branch without the owner doing anything —
+though `key_tree.py` as written has no join at all. If
 your workload is share-heavy and revoke-light, the tree may be the better
 trade; PRE wins when revocations are frequent or groups are large.
 
@@ -552,16 +662,17 @@ model", not as PRE's ceiling.
 
 | Step | Server sees | Server holds a private key? | Server sees the DEK? |
 | --- | --- | --- | --- |
-| Upload | plaintext file (see §5a — uploads are plaintext-in by design) | owner's Umbral secret key | **yes** |
-| Share | recipient's public key | owner's Umbral secret key | no |
+| **Upload** | ciphertext, capsule, encrypted DEK, owner's public key | **no** | **no** |
+| **Share** | a kfrag, public keys | **no** | **no** |
 | **Read (proxy step)** | capsule, kfrag, public keys | **no** | **no** |
 | **Revoke** | a username | **no** | **no** |
 
-Upload and share use the owner's secret key server-side — the same owner-side
-setup boundary that already applies to `/api/naive/upload/` and
-`/api/tree/upload/`, and the same `load_user()` simulation described in §5a. The
-two steps that carry the security claim — the proxy re-encryption and the
-revocation — touch no private key and no plaintext at all.
+No step uses a private key or sees the DEK server-side any more. Upload and
+share run in `owner_client.py`; the server receives their output. The two steps
+that carry the security claim — the proxy re-encryption and the revocation —
+touch no private key and no plaintext, exactly as before. (The server's
+*database* still holds users' keys, as the §5a simulation of client key
+storage; no request handler in the primary flow loads them.)
 
 
 ---
@@ -611,12 +722,20 @@ are deliberately different colours so the guarantee is never ambiguous:
 
 | Banner | Colour | Shown on | What it means |
 | --- | --- | --- | --- |
-| **Demonstration mode** | amber | pages running `owner_client` / `recipient_client` logic | *"this page simulates &lt;username&gt;'s local device for demo purposes. In a real deployment, this decrypt/re-encrypt step would run on that user's own device, not on this server."* The crypto is real; the device boundary is simulated. |
+| **Demonstration mode** | amber | pages running `owner_client` / `recipient_client` logic | *"this page simulates &lt;username&gt;'s local device for demo purposes. In a real deployment, this step (encrypting, decrypting or re-wrapping keys) would run on that user's own device, not on this server."* The crypto is real; the device boundary is simulated. |
 | **Demo shortcut** | red | pages calling a `/api/*/demo-*-shortcut/` endpoint | *"the server decrypts this file directly. Not part of the real E2EE design."* The server genuinely holds the plaintext. |
 
-Pages that show **neither** banner decrypt nothing: the dashboard, the upload
-page, the mechanisms page, and a PRE file's detail page (whose revoke button
-performs zero cryptographic operations — it deletes one row).
+Pages that show **neither** banner run no client code and no cryptography: the
+dashboard and the mechanisms page. The upload page and every file's detail page
+carry the amber banner, because uploading and sharing run `owner_client.py` in
+the console process — a PRE file's *revoke* button still performs zero
+cryptographic operations, but its *share* button mints a kfrag with the owner's
+secret key.
+
+One thing the amber banner on the upload page should not be read as hiding:
+your browser sends the file to the console, and the console encrypts it on the
+owner's behalf before calling the API. The vault API receives only ciphertext;
+the console process, standing in for the owner's device, does see the file.
 
 This is enforced, not just documented.
 `console/tests.py::BannerDisclosureTests::test_every_page_that_decrypts_shows_exactly_one_banner`
@@ -629,8 +748,8 @@ sibling test asserts no page shows both at once.
 | Page | Shows |
 | --- | --- |
 | `/` | every file, its mechanism, owner, members, and a hash of its stored ciphertext |
-| `/upload/` | upload under any of the three mechanisms |
-| `/file/<id>/` | members, per-member **Revoke**, share controls, and — after a revocation — a before/after comparison of what actually changed |
+| `/upload/` | upload under any of the three mechanisms, encrypted by `owner_client.upload()` |
+| `/file/<id>/` | members, per-member **Revoke**, **Share** (naive and PRE), and — after either — a before/after comparison of what actually changed and what crossed the wire |
 | `/view-as/` | read a file as any user via the real client scripts; explicit **Access Denied** for revoked users |
 | `/view-as/shortcut/` | the same read done server-side, for contrast, under the red banner |
 | `/mechanisms/` | the §5/§7 cost comparison, with live branch keys and kfrag lists |

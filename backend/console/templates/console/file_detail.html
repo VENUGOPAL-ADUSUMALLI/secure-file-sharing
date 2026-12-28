@@ -57,18 +57,47 @@
 
   {% if file.mechanism == "pre" %}
     <p class="note">
-      Sharing a proxy-re-encrypted file stores one <em>kfrag</em> and re-encrypts
-      nothing — the file, its DEK and everyone else's access are untouched.
-      Revoking is the mirror image: it deletes that one row and performs
-      <strong>zero</strong> cryptographic operations, so no device simulation is
-      involved and this page shows no demonstration banner.
+      Sharing a proxy-re-encrypted file mints one <em>kfrag</em> with the owner's
+      own Umbral secret key — on the owner's device, simulated here — and stores
+      it. Nothing is re-encrypted: the file, its DEK and everyone else's access
+      are untouched. Revoking is the mirror image: it deletes that one row and
+      performs <strong>zero</strong> cryptographic operations.
+    </p>
+  {% elif file.mechanism == "naive" %}
+    <p class="note">
+      Sharing a naive file is cheap: the owner unwraps the existing DEK and wraps
+      it for one more public key — on the owner's device, simulated here. The
+      file is not re-encrypted and nobody else's key changes. It is
+      <em>revoking</em> that is expensive under this mechanism.
     </p>
   {% else %}
     <p class="note">
-      The <code>{{ file.mechanism }}</code> mechanism fixes its recipients at upload
-      time — there is no incremental share step in this backend. Proxy re-encryption
-      is the mechanism that makes sharing cheap and additive.
+      The <code>{{ file.mechanism }}</code> mechanism fixes its members at upload
+      time — <code>key_tree.py</code> has no join operation, so there is no
+      incremental share step in this backend.
     </p>
+  {% endif %}
+
+  {% if result and result.kind == "share" %}
+    <h2>What that share actually did</h2>
+    <div class="card">
+      <p>Shared with <strong>{{ result.username }}</strong> under the
+         <span class="pill">{{ result.mechanism }}</span> mechanism.</p>
+      <p><strong>Cryptographic work:</strong> {{ result.crypto_note }}</p>
+
+      <table>
+        <tr><th>Stored ciphertext</th><th>Before</th><th>After</th><th>Result</th></tr>
+        <tr>
+          <td>SHA-256 prefix</td>
+          <td class="mono">{{ result.blob_before }}</td>
+          <td class="mono">{{ result.blob_after }}</td>
+          <td>{% if result.blob_changed %}<span class="rotated">re-encrypted</span>
+              {% else %}<span class="unchanged">untouched</span>{% endif %}</td>
+        </tr>
+      </table>
+
+      {% include "console/_wire.html" with exchanges=result.exchanges %}
+    </div>
   {% endif %}
 
   {% if result and result.kind == "revoke" %}

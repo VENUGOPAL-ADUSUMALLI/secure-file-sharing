@@ -13,6 +13,8 @@ file's revocation cannot leak into another file's state.
 import base64
 from pathlib import Path
 
+from django.core.files.uploadedfile import SimpleUploadedFile
+
 from vault.models import File, TreeState, WrappedKey
 
 from .base import CONTENT, VaultAPITestCase
@@ -64,7 +66,18 @@ class TreeUploadShareTests(VaultAPITestCase):
 
         a, b = TreeState.objects.get(file__file_id="a.pdf"), TreeState.objects.get(file__file_id="b.pdf")
         self.assertNotEqual(a.node_keys["n1"], b.node_keys["n1"])
-        self.assertNotEqual(a.node_keys["root"], b.node_keys["root"])
+        self.assertNotEqual(a.node_keys["n2"], b.node_keys["n2"])
+
+    def test_server_stores_branch_keys_only(self):
+        """The owner's client generates the tree; leaf and root keys stay there.
+
+        key_tree.py creates a key for every node but only ever uses the two
+        branch keys, so those are all the client uploads.
+        """
+        self.upload("tree", "report.pdf", "alice", TREE_MEMBERS)
+
+        state = TreeState.objects.get(file__file_id="report.pdf")
+        self.assertEqual(set(state.node_keys), {"n1", "n2"})
 
 
 class TreeRevocationTests(VaultAPITestCase):
@@ -401,3 +414,70 @@ class MechanismComparisonTests(VaultAPITestCase):
         self.assertEqual(WrappedKey.objects.filter(file__file_id="naive.pdf").count(), 2)
         # tree: two branch keys, and it would still be two with 10,000 users.
         self.assertEqual(WrappedKey.objects.filter(file__file_id="tree.pdf").count(), 2)
+
+
+class TreeClientSideUploadTests(VaultAPITestCase):
+    """Upload is encrypted by owner_client.py; the server only stores it."""
+
+    def test_upload_never_sends_plaintext(self):
+        response = self.upload("tree", "report.pdf", "alice", TREE_MEMBERS)
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertNoPlaintextOnTheWire()
+
+    def test_upload_body_carries_only_ciphertext_and_key_material(self):
+        self.upload("tree", "report.pdf", "alice", TREE_MEMBERS)
+
+        uploads = self.posted("/tree/upload/")
+        self.assertEqual(len(uploads), 1)
+        self.assertEqual(
+            set(uploads[0]),
+            {"file_id", "owner", "blob_b64", "wrapped_for_branch", "branch_keys", "known_paths"},
+        )
+        # Branch keys only -- the leaf and root keys never leave the owner.
+        self.assertEqual(sorted(uploads[0]["branch_keys"]), ["n1", "n2"])
+        self.assertNotIn(CONTENT, base64.b64decode(uploads[0]["blob_b64"]))
+
+    def test_the_upload_endpoint_runs_no_crypto(self):
+        self.upload("tree", "a.pdf", "alice", TREE_MEMBERS)
+        body = dict(self.posted("/tree/upload/")[0], file_id="b.pdf")
+
+        with self.server_may_not_touch_keys_or_crypto():
+            response = self.client.post("/api/tree/upload/", body, format="json")
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertServerCannotEncrypt()
+        self.assertCanRead("b.pdf", "carol")
+
+    def test_a_plaintext_file_upload_is_rejected(self):
+        response = self.client.post(
+            "/api/tree/upload/",
+            {"file": SimpleUploadedFile("report.pdf", CONTENT),
+             "file_id": "report.pdf", "owner": "alice", "recipients": "alice,bob"},
+            format="multipart",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("blob_b64", response.data)
+        self.assertFalse(File.objects.exists())
+
+    def test_a_member_on_the_wrong_branch_is_rejected(self):
+        """A client cannot move someone to a branch they do not belong to."""
+        self.upload("tree", "a.pdf", "alice", TREE_MEMBERS)
+        body = dict(self.posted("/tree/upload/")[0], file_id="b.pdf")
+        body["known_paths"] = dict(body["known_paths"], alice=["alice", "n2", "root"])
+
+        response = self.client.post("/api/tree/upload/", body, format="json")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("alice", response.data["detail"])
+
+    def test_a_tree_file_cannot_be_shared_after_upload(self):
+        """key_tree.py has no join operation; the client says so plainly."""
+        self.upload("tree", "report.pdf", "alice", ["alice", "bob", "carol"])
+
+        response = self.share("tree", "report.pdf", "dave")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("fixes its members at upload time", response.data["detail"])
+        self.assertDenied("report.pdf", "dave")

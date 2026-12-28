@@ -16,7 +16,10 @@ urlpatterns = [
     path("files/", views.files, name="files"),
 
     # --- mechanism 1: naive_revocation.py ----------------------------------
+    # Upload: stores ciphertext + wrapped keys the owner's client produced.
     path("naive/upload/", views.naive_upload, name="naive-upload"),
+    # Share after upload: one more wrapped copy of the same DEK. No crypto.
+    path("naive/share/", views.naive_share, name="naive-share"),
     # Revocation, step 1: read-only, gives the owner their own key material.
     path("naive/file/<path:file_id>/", views.naive_file, name="naive-file"),
     # Revocation, step 2: stores what the owner computed locally. No crypto.

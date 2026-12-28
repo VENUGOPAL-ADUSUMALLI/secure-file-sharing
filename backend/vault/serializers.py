@@ -10,23 +10,6 @@ from rest_framework import serializers
 from .models import File, UserAccount
 
 
-class UsernameListField(serializers.ListField):
-    """A list of usernames that also accepts a comma-separated string.
-
-    Uploads arrive as multipart/form-data, where a list is normally sent as a
-    repeated `recipients` key.  Accepting "alice,carol" as well makes the
-    endpoint easy to hit from curl.
-    """
-
-    child = serializers.CharField()
-
-    def to_internal_value(self, data):
-        # A single "alice,carol" value arrives as a 1-element list from a QueryDict.
-        if len(data) == 1 and isinstance(data[0], str) and "," in data[0]:
-            data = [part.strip() for part in data[0].split(",") if part.strip()]
-        return super().to_internal_value(data)
-
-
 class UserRegisterSerializer(serializers.Serializer):
     """POST /api/users/ -- create a username and generate its RSA keypair."""
 
@@ -39,28 +22,6 @@ class UserAccountSerializer(serializers.ModelSerializer):
     class Meta:
         model = UserAccount
         fields = ["username", "created_at"]
-
-
-class UploadSerializer(serializers.Serializer):
-    """Body of /api/naive/upload/ and /api/tree/upload/."""
-
-    # The plaintext to encrypt. It is read into memory, handed to the existing
-    # upload function, and never written to disk in the clear.
-    file = serializers.FileField()
-
-    # Logical id used in every later URL. Defaults to the uploaded filename.
-    file_id = serializers.CharField(max_length=255, required=False, allow_blank=True)
-
-    owner = serializers.CharField(max_length=150)
-
-    # naive: each of these gets its own RSA-wrapped copy of the DEK.
-    # tree:  each must be an existing tree member; access comes from the branch.
-    recipients = UsernameListField(allow_empty=False)
-
-    def validate_file_id(self, value):
-        if value and File.objects.filter(file_id=value).exists():
-            raise serializers.ValidationError(f"file_id '{value}' already exists")
-        return value
 
 
 class DemoRevokeShortcutSerializer(serializers.Serializer):
@@ -99,6 +60,65 @@ class Base64MapField(serializers.DictField):
     """A {name: base64} mapping, decoded to {name: bytes}."""
 
     child = Base64Field()
+
+
+class UploadSerializer(serializers.Serializer):
+    """Shared fields of the three upload endpoints.
+
+    An upload carries CIPHERTEXT.  owner_client.py encrypted the file on the
+    owner's machine before this request was built, so -- exactly like the
+    commit-revoke serializers below -- there is no field here through which a
+    plaintext file could reach the server.  The old multipart `file` field is
+    gone: sending the plaintext for the server to encrypt was the problem.
+    """
+
+    # Logical id used in every later URL.
+    file_id = serializers.CharField(max_length=255)
+
+    owner = serializers.CharField(max_length=150)
+
+    # The file, already encrypted under a DEK the server never sees.
+    blob_b64 = Base64Field()
+
+    def validate_file_id(self, value):
+        if File.objects.filter(file_id=value).exists():
+            raise serializers.ValidationError(f"file_id '{value}' already exists")
+        return value
+
+
+class NaiveUploadSerializer(UploadSerializer):
+    """Body of /api/naive/upload/."""
+
+    # {username: base64 RSA-OAEP-wrapped DEK}, one per recipient incl. the owner.
+    wrapped_keys = Base64MapField(allow_empty=False)
+
+
+class NaiveShareSerializer(serializers.Serializer):
+    """Body of /api/naive/share/ -- one more wrapped copy of the SAME DEK.
+
+    No ciphertext travels: sharing does not re-encrypt the file.
+    """
+
+    file_id = serializers.CharField(max_length=255)
+    owner = serializers.CharField(max_length=150)
+    recipient = serializers.CharField(max_length=150)
+
+    # The existing DEK, wrapped by the owner under the recipient's public key.
+    wrapped_key_b64 = Base64Field()
+
+
+class TreeUploadSerializer(UploadSerializer):
+    """Body of /api/tree/upload/."""
+
+    # {"n1": b64, "n2": b64} -- the DEK wrapped under each branch key.
+    wrapped_for_branch = Base64MapField(allow_empty=False)
+
+    # {"n1": b64, "n2": b64} -- this file's own branch keys (see BACKEND.md 5a
+    # on why the tree mechanism keeps branch keys server-side).
+    branch_keys = Base64MapField(allow_empty=False)
+
+    # Tree topology for the members given access: {username: [leaf, branch, root]}.
+    known_paths = serializers.DictField(child=serializers.ListField(child=serializers.CharField()))
 
 
 class CommitRevokeSerializer(serializers.Serializer):
@@ -150,13 +170,18 @@ class TreeCommitRevokeSerializer(CommitRevokeSerializer):
 class PREUploadSerializer(UploadSerializer):
     """Body of /api/pre/upload/.
 
-    Same as the other uploads except recipients are OPTIONAL: under PRE,
-    sharing is a separate, cheap, additive step (/api/pre/share/) rather than
-    something baked into the upload. Any recipients given here are simply
-    shared with immediately as a convenience.
+    The DEK arrives sealed: a capsule plus the DEK encrypted under the owner's
+    own Umbral public key, both produced on the owner's machine.  There are no
+    recipients here -- under PRE, sharing is a separate, cheap, additive step
+    (/api/pre/share/), which owner_client.upload_pre() simply calls once per
+    initial recipient.
     """
 
-    recipients = UsernameListField(allow_empty=True, required=False, default=list)
+    capsule_b64 = Base64Field()
+    dek_ciphertext_b64 = Base64Field()
+
+    # The owner's Umbral PUBLIC key; must match the one in the key directory.
+    owner_public_key_b64 = Base64Field()
 
 
 class PREShareSerializer(serializers.Serializer):
@@ -165,9 +190,12 @@ class PREShareSerializer(serializers.Serializer):
     file_id = serializers.CharField(max_length=255)
     owner = serializers.CharField(max_length=150)
 
-    # The person being granted access. The owner derives a kfrag for them;
-    # nothing about the file or anyone else's access changes.
+    # The person being granted access.
     recipient = serializers.CharField(max_length=150)
+
+    # The re-encryption key fragment, minted on the OWNER'S machine with the
+    # owner's secret key. The server only verifies and stores it.
+    kfrag_b64 = Base64Field()
 
 
 class PRERevokeSerializer(serializers.Serializer):

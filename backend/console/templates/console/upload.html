@@ -2,7 +2,8 @@
 {% block title %}Upload — E2EE Vault Console{% endblock %}
 {% block content %}
   <h1>Upload a file</h1>
-  <p class="sub">Posts to the same <code>/api/&lt;mechanism&gt;/upload/</code> endpoint the test suite uses.</p>
+  <p class="sub">Encrypts with <code>owner_client.upload()</code>, then posts only ciphertext to
+    <code>/api/&lt;mechanism&gt;/upload/</code> — the same path the test suite uses.</p>
 
   <form method="post" enctype="multipart/form-data">
     {% csrf_token %}
@@ -43,11 +44,13 @@
   </div>
 
   <p class="note">
-    <strong>Note on uploads.</strong> Upload is the one operation where this backend
-    deliberately hands the server a plaintext file: there is no client-side upload
-    script, so the server encrypts on the owner's behalf. That is a documented scope
-    boundary (BACKEND.md §5a), not an accident. It is also why this page shows neither
-    warning banner — nothing here is <em>decrypted</em>; the plaintext simply arrives
-    already known to the server.
+    <strong>Note on uploads.</strong> The vault API no longer accepts a file to
+    encrypt. The file is encrypted, and its key wrapped or sealed, by the owner's
+    client code <em>before</em> anything is sent; the server stores ciphertext and
+    wrapped keys only. On this page that client code runs inside the console
+    process, standing in for the owner's own device — which is what the banner
+    above discloses. Your browser still hands the file to this console, so do not
+    read this page as proof of device separation; read
+    <code>owner_client.py</code> and the upload tests for that.
   </p>
 {% endblock %}

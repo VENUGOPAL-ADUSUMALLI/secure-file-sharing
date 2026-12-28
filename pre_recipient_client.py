@@ -49,7 +49,7 @@ from file_crypto import decrypt_file
 import pre_sharing
 
 # Transport is shared with the other client scripts -- one client library.
-from owner_client import DEFAULT_BASE_URL, HttpTransport, _ensure_django, lookup_mechanism
+from owner_client import DEFAULT_BASE_URL, HttpTransport, load_own_umbral_key, lookup_mechanism
 
 
 class PRERecipientClientError(Exception):
@@ -57,11 +57,12 @@ class PRERecipientClientError(Exception):
 
 
 def _load_own_umbral_key(username: str):
-    """This user's OWN Umbral secret key. Never anybody else's."""
-    _ensure_django()
-    from vault.services import load_umbral_secret_key
+    """This user's OWN Umbral secret key. Never anybody else's.
 
-    return load_umbral_secret_key(username)
+    The loader is shared with owner_client.py -- one client library, one place
+    that knows where this device keeps its key.
+    """
+    return load_own_umbral_key(username)
 
 
 # ===========================================================================

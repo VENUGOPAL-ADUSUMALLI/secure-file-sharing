@@ -1,11 +1,12 @@
 {% comment %}
 AMBER banner. Shown on every page that runs owner_client / recipient_client
-logic inside the server process. The client code is genuine and unmodified;
-what is simulated is the separation between the user's device and the server.
+logic inside the server process -- uploading, sharing, revoking or reading as a
+user. The client code is genuine and unmodified; what is simulated is the
+separation between the user's device and the server.
 {% endcomment %}
 <div class="banner banner-demo-mode">
   <span class="tag">Demonstration mode</span>
   this page simulates {{ banner_user }}'s local device for demo purposes.
-  In a real deployment, this decrypt/re-encrypt step would run on that user's
-  own device, not on this server.
+  In a real deployment, this step (encrypting, decrypting or re-wrapping keys)
+  would run on that user's own device, not on this server.
 </div>

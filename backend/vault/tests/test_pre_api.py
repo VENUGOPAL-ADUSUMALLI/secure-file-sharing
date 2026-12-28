@@ -19,9 +19,11 @@ from pathlib import Path
 from unittest import mock
 
 import umbral_pre
+from django.core.files.uploadedfile import SimpleUploadedFile
 
 import file_crypto
 import pre_sharing
+from vault import services
 from vault.models import File, PREFile, PREGrant
 
 from .base import CONTENT, VaultAPITestCase
@@ -43,11 +45,8 @@ class PREAPITestCase(VaultAPITestCase):
         return pre_recipient_client.download(file_id, username, transport=self.transport)
 
     def share(self, file_id, recipient, owner="alice"):
-        return self.client.post(
-            "/api/pre/share/",
-            {"file_id": file_id, "owner": owner, "recipient": recipient},
-            format="json",
-        )
+        """Share through owner_client.share_pre(): the kfrag is minted locally."""
+        return super().share("pre", file_id, recipient, owner=owner)
 
     def pre_revoke(self, file_id, username, owner="alice"):
         return self.client.post(
@@ -410,3 +409,178 @@ class PREMechanismComparisonTests(PREAPITestCase):
         # PRE: not a single byte of the file changed.
         self.assertEqual((Path(self.media_root) / pre_file.storage_path).read_bytes(),
                          pre_blob, "PRE revocation must not touch the file")
+
+
+def _b64(raw):
+    return base64.b64encode(bytes(raw)).decode()
+
+
+class PREClientSideUploadTests(PREAPITestCase):
+    """Upload is encrypted and sealed by owner_client.py; the server stores it."""
+
+    def recover_dek(self):
+        """The real DEK, opened out-of-band with the owner's secret key."""
+        state = PREFile.objects.get()
+        return pre_sharing.owner_decrypt(
+            pre_sharing.capsule_from_bytes(bytes(state.capsule)),
+            bytes(state.dek_ciphertext),
+            services.load_umbral_secret_key("alice"),
+        )
+
+    def test_upload_never_sends_plaintext_or_the_dek(self):
+        response = self.upload("pre", "report.pdf", "alice", RECIPIENTS)
+
+        self.assertEqual(response.status_code, 201, response.data)
+        wire = self.assertNoPlaintextOnTheWire()
+        self.assertNotIn(_b64(self.recover_dek()), wire)
+
+    def test_upload_body_carries_only_ciphertext_and_the_sealed_dek(self):
+        self.upload("pre", "report.pdf", "alice", [])
+
+        uploads = self.posted("/pre/upload/")
+        self.assertEqual(len(uploads), 1)
+        self.assertEqual(
+            set(uploads[0]),
+            {"file_id", "owner", "blob_b64", "capsule_b64",
+             "dek_ciphertext_b64", "owner_public_key_b64"},
+        )
+        self.assertNotIn(CONTENT, base64.b64decode(uploads[0]["blob_b64"]))
+
+    def test_upload_needs_no_secret_key_even_on_the_client(self):
+        """Sealing a DEK for yourself uses only the PUBLIC half of your key."""
+        with mock.patch.object(
+                services, "load_umbral_secret_key",
+                side_effect=AssertionError("an upload loaded a SECRET key!")):
+            response = self.upload("pre", "report.pdf", "alice", [])
+
+        self.assertEqual(response.status_code, 201, response.data)
+
+    def test_the_upload_endpoint_loads_no_secret_key_and_runs_no_crypto(self):
+        self.upload("pre", "a.pdf", "alice", [])
+        body = dict(self.posted("/pre/upload/")[0], file_id="b.pdf")
+
+        with self.server_may_not_touch_keys_or_crypto():
+            response = self.client.post("/api/pre/upload/", body, format="json")
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertServerCannotEncrypt()
+        # What it stored is genuinely usable: share it, then read it.
+        self.assertEqual(self.share("b.pdf", "bob").status_code, 201)
+        self.assertPRECanRead("b.pdf", "bob")
+
+    def test_a_plaintext_file_upload_is_rejected(self):
+        response = self.client.post(
+            "/api/pre/upload/",
+            {"file": SimpleUploadedFile("report.pdf", CONTENT),
+             "file_id": "report.pdf", "owner": "alice"},
+            format="multipart",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("blob_b64", response.data)
+        self.assertFalse(File.objects.exists())
+
+    def test_an_upload_under_someone_elses_public_key_is_rejected(self):
+        """Otherwise bob could plant a file "owned by alice" that only bob opens."""
+        self.upload("pre", "a.pdf", "alice", [])
+        body = dict(self.posted("/pre/upload/")[0], file_id="b.pdf")
+        body["owner_public_key_b64"] = services.umbral_public_key_b64("bob")
+
+        response = self.client.post("/api/pre/upload/", body, format="json")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("not the one registered", response.data["detail"])
+
+    def test_an_upload_with_a_garbage_capsule_is_rejected(self):
+        self.upload("pre", "a.pdf", "alice", [])
+        body = dict(self.posted("/pre/upload/")[0], file_id="b.pdf",
+                    capsule_b64=_b64(b"not a capsule"))
+
+        response = self.client.post("/api/pre/upload/", body, format="json")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("capsule", response.data["detail"])
+
+
+class PREClientSideShareTests(PREAPITestCase):
+    """The kfrag is minted on the owner's machine; the server verifies and stores."""
+
+    def setUp(self):
+        super().setUp()
+        self.upload("pre", "report.pdf", "alice", [])
+
+    def kfrag_body(self, owner, recipient, minted_by=None, minted_for=None):
+        """A share request whose kfrag was minted by/for whoever we say."""
+        sk = services.load_umbral_secret_key(minted_by or owner)
+        pk = services.load_umbral_public_key(minted_for or recipient)
+        kfrag = pre_sharing.create_kfrags(sk, sk.public_key(), pk)[0]
+        return {"file_id": "report.pdf", "owner": owner, "recipient": recipient,
+                "kfrag_b64": _b64(pre_sharing.kfrag_to_bytes(kfrag))}
+
+    def test_share_body_is_one_kfrag(self):
+        self.share("report.pdf", "bob")
+
+        shares = self.posted("/pre/share/")
+        self.assertEqual(len(shares), 1)
+        self.assertEqual(set(shares[0]), {"file_id", "owner", "recipient", "kfrag_b64"})
+
+    def test_share_never_sends_a_secret_key_or_the_dek(self):
+        self.transport.sent.clear()
+
+        self.share("report.pdf", "bob")
+
+        wire = self.assertNoPlaintextOnTheWire()
+        secret = pre_sharing.secret_key_to_bytes(services.load_umbral_secret_key("alice"))
+        self.assertNotIn(_b64(secret), wire)
+
+    def test_the_share_endpoint_loads_no_secret_key_and_mints_nothing(self):
+        """The owner's job is done by hand; the server may only verify and store."""
+        body = self.kfrag_body("alice", "bob")
+
+        with self.server_may_not_touch_keys_or_crypto():
+            response = self.client.post("/api/pre/share/", body, format="json")
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertPRECanRead("report.pdf", "bob")
+
+    def test_a_kfrag_minted_for_someone_else_is_rejected(self):
+        body = self.kfrag_body("alice", "bob", minted_for="carol")
+
+        response = self.client.post("/api/pre/share/", body, format="json")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("does not verify", response.data["detail"])
+        self.assertPREDenied("report.pdf", "bob")
+
+    def test_a_kfrag_minted_by_someone_else_is_rejected(self):
+        """dave cannot grant himself access by signing his own kfrag."""
+        body = self.kfrag_body("alice", "dave", minted_by="dave")
+
+        response = self.client.post("/api/pre/share/", body, format="json")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("does not verify", response.data["detail"])
+        self.assertPREDenied("report.pdf", "dave")
+
+    def test_a_garbage_kfrag_is_rejected(self):
+        response = self.client.post("/api/pre/share/", {
+            "file_id": "report.pdf", "owner": "alice", "recipient": "bob",
+            "kfrag_b64": _b64(b"not a kfrag"),
+        }, format="json")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertFalse(PREGrant.objects.exists())
+
+    def test_owner_client_revoke_reaches_the_kfrag_delete(self):
+        """owner_client.revoke() handles a PRE file: one request, no crypto."""
+        import owner_client
+
+        self.share("report.pdf", "bob")
+        self.transport.sent.clear()
+
+        result = owner_client.revoke("report.pdf", "alice", "bob", transport=self.transport)
+
+        self.assertEqual(result["mechanism"], "pre")
+        self.assertEqual(self.posted("/pre/revoke/"),
+                         [{"file_id": "report.pdf", "owner": "alice", "revoke": "bob"}])
+        self.assertPREDenied("report.pdf", "bob")

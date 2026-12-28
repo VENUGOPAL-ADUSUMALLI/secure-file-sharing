@@ -15,6 +15,9 @@ test_demo_shortcut_not_for_production, and by nothing else.
 import base64
 from pathlib import Path
 
+from django.core.files.uploadedfile import SimpleUploadedFile
+
+from vault import services
 from vault.models import File, WrappedKey
 
 from .base import CONTENT, VaultAPITestCase
@@ -310,3 +313,203 @@ class NaiveEdgeCaseTests(VaultAPITestCase):
         listing = self.client.get("/api/files/").data
         self.assertEqual(len(listing), 1)
         self.assertEqual(listing[0]["recipients"], ["Alice"])
+
+
+class NaiveClientSideUploadTests(VaultAPITestCase):
+    """Upload is encrypted by owner_client.py; the server only stores it."""
+
+    def setUp(self):
+        super().setUp()
+        self.register("Alice", "Bob", "Carol")
+
+    def test_upload_never_sends_plaintext(self):
+        response = self.upload("naive", "report.pdf", "Alice", ["Alice", "Bob", "Carol"])
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertNoPlaintextOnTheWire()
+
+    def test_upload_body_carries_only_ciphertext_and_wrapped_keys(self):
+        self.upload("naive", "report.pdf", "Alice", ["Alice", "Bob", "Carol"])
+
+        uploads = self.posted("/naive/upload/")
+        self.assertEqual(len(uploads), 1)
+        # An exact field whitelist: there is no channel for a plaintext file.
+        self.assertEqual(set(uploads[0]), {"file_id", "owner", "blob_b64", "wrapped_keys"})
+        self.assertEqual(sorted(uploads[0]["wrapped_keys"]), ["Alice", "Bob", "Carol"])
+        self.assertNotIn(CONTENT, base64.b64decode(uploads[0]["blob_b64"]))
+
+    def test_upload_never_sends_the_dek(self):
+        self.upload("naive", "report.pdf", "Alice", ["Alice", "Bob", "Carol"])
+
+        # Recover the real DEK out-of-band, then search the wire for it.
+        own = WrappedKey.objects.get(recipient_username="Alice")
+        dek = services.load_user("Alice").unwrap_key(bytes(own.wrapped_key))
+
+        self.assertNotIn(base64.b64encode(dek).decode(), self.transport.sent_bodies_as_text())
+
+    def test_the_upload_endpoint_loads_no_private_key_and_runs_no_crypto(self):
+        """Replay a client-built body with every key loader and cipher disabled."""
+        self.upload("naive", "a.pdf", "Alice", ["Alice", "Bob", "Carol"])
+        body = dict(self.posted("/naive/upload/")[0], file_id="b.pdf")
+
+        with self.server_may_not_touch_keys_or_crypto():
+            response = self.client.post("/api/naive/upload/", body, format="json")
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertServerCannotEncrypt()
+        # What it stored is genuinely usable: Bob can read the replayed file.
+        self.assertCanRead("b.pdf", "Bob")
+
+    def test_a_plaintext_file_upload_is_rejected(self):
+        """The old multipart upload -- "here is my file, encrypt it for me"."""
+        response = self.client.post(
+            "/api/naive/upload/",
+            {"file": SimpleUploadedFile("report.pdf", CONTENT),
+             "file_id": "report.pdf", "owner": "Alice", "recipients": "Alice,Bob"},
+            format="multipart",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("blob_b64", response.data)
+        self.assertFalse(File.objects.exists())
+
+    def test_the_owner_always_gets_a_key_even_if_not_listed(self):
+        response = self.upload("naive", "report.pdf", "Alice", ["Bob"])
+
+        self.assertEqual(response.data["recipients"], ["Alice", "Bob"])
+        self.assertCanRead("report.pdf", "Alice")
+
+    def test_an_upload_with_no_key_for_the_owner_is_rejected(self):
+        self.upload("naive", "a.pdf", "Alice", ["Alice", "Bob"])
+        body = dict(self.posted("/naive/upload/")[0], file_id="b.pdf")
+        del body["wrapped_keys"]["Alice"]
+
+        response = self.client.post("/api/naive/upload/", body, format="json")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("owner", response.data["detail"])
+
+
+class NaiveShareAfterUploadTests(VaultAPITestCase):
+    """Adding a recipient later: one unwrap + one wrap, on the owner's machine."""
+
+    def setUp(self):
+        super().setUp()
+        self.register("Alice", "Bob", "Carol", "Dave")
+        self.upload("naive", "report.pdf", "Alice", ["Alice", "Bob", "Carol"])
+        self.file = File.objects.get(file_id="report.pdf")
+
+    def blob(self):
+        return (Path(self.media_root) / self.file.storage_path).read_bytes()
+
+    def test_share_grants_access(self):
+        self.assertDenied("report.pdf", "Dave")
+
+        response = self.share("naive", "report.pdf", "Dave")
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data["recipients"], ["Alice", "Bob", "Carol", "Dave"])
+        self.assertCanRead("report.pdf", "Dave")
+
+    def test_share_re_encrypts_nothing_and_leaves_other_keys_alone(self):
+        blob_before = self.blob()
+        keys_before = {r.recipient_username: bytes(r.wrapped_key)
+                       for r in WrappedKey.objects.all()}
+
+        self.share("naive", "report.pdf", "Dave")
+
+        self.assertEqual(self.blob(), blob_before, "sharing must NOT re-encrypt the file")
+        for name, wrapped in keys_before.items():
+            self.assertEqual(
+                bytes(WrappedKey.objects.get(recipient_username=name).wrapped_key),
+                wrapped, f"{name}'s wrapped key must be untouched")
+        self.assertEqual(WrappedKey.objects.count(), len(keys_before) + 1)
+
+    def test_share_never_sends_plaintext_or_the_dek(self):
+        own = WrappedKey.objects.get(recipient_username="Alice")
+        dek = services.load_user("Alice").unwrap_key(bytes(own.wrapped_key))
+        self.transport.sent.clear()
+
+        self.share("naive", "report.pdf", "Dave")
+
+        wire = self.assertNoPlaintextOnTheWire()
+        self.assertNotIn(base64.b64encode(dek).decode(), wire)
+
+    def test_share_body_is_one_wrapped_key(self):
+        self.share("naive", "report.pdf", "Dave")
+
+        shares = self.posted("/naive/share/")
+        self.assertEqual(len(shares), 1)
+        self.assertEqual(set(shares[0]), {"file_id", "owner", "recipient", "wrapped_key_b64"})
+
+    def test_the_share_endpoint_loads_no_private_key_and_runs_no_crypto(self):
+        """Do the owner's job by hand, then post it with the server locked down."""
+        import owner_client
+
+        own = WrappedKey.objects.get(recipient_username="Alice")
+        dek = services.load_user("Alice").unwrap_key(bytes(own.wrapped_key))
+        dave = owner_client.wrap_only_user("Dave", services.public_key_pem("Dave"))
+        body = {
+            "file_id": "report.pdf", "owner": "Alice", "recipient": "Dave",
+            "wrapped_key_b64": base64.b64encode(dave.wrap_key(dek)).decode(),
+        }
+
+        with self.server_may_not_touch_keys_or_crypto():
+            response = self.client.post("/api/naive/share/", body, format="json")
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertCanRead("report.pdf", "Dave")
+
+    def test_only_the_owner_can_share(self):
+        # The client refuses: Bob's fetch does not carry the owner-only fields.
+        refused = self.share("naive", "report.pdf", "Dave", owner="Bob")
+        self.assertEqual(refused.status_code, 400)
+        self.assertIn("not the owner", refused.data["detail"])
+
+        # And the server refuses on its own, whatever a client sends.
+        response = self.client.post("/api/naive/share/", {
+            "file_id": "report.pdf", "owner": "Bob", "recipient": "Dave",
+            "wrapped_key_b64": base64.b64encode(b"anything").decode(),
+        }, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("only the owner", response.data["detail"])
+        self.assertDenied("report.pdf", "Dave")
+
+    def test_cannot_share_twice_with_the_same_person(self):
+        refused = self.share("naive", "report.pdf", "Bob")
+        self.assertEqual(refused.status_code, 400)
+        self.assertIn("already has access", refused.data["detail"])
+
+        response = self.client.post("/api/naive/share/", {
+            "file_id": "report.pdf", "owner": "Alice", "recipient": "Bob",
+            "wrapped_key_b64": base64.b64encode(b"anything").decode(),
+        }, format="json")
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("already has access", response.data["detail"])
+
+    def test_sharing_with_an_unregistered_user_is_rejected(self):
+        response = self.share("naive", "report.pdf", "Mallory")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("Mallory", response.data["detail"])
+
+    def test_wrong_mechanism_endpoint_is_rejected(self):
+        self.upload("tree", "tree.pdf", "alice", ["alice", "bob", "carol", "dave"])
+
+        response = self.client.post("/api/naive/share/", {
+            "file_id": "tree.pdf", "owner": "alice", "recipient": "Dave",
+            "wrapped_key_b64": base64.b64encode(b"anything").decode(),
+        }, format="json")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("tree", response.data["detail"])
+
+    def test_someone_shared_with_later_can_still_be_revoked(self):
+        self.share("naive", "report.pdf", "Dave")
+        self.assertCanRead("report.pdf", "Dave")
+
+        self.revoke("naive", "report.pdf", "Dave")
+
+        self.assertDenied("report.pdf", "Dave")
+        for name in ["Alice", "Bob", "Carol"]:
+            self.assertCanRead("report.pdf", name)

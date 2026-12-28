@@ -5,17 +5,24 @@ Nothing in this file re-implements cryptography.  Every encrypt/decrypt/wrap/
 unwrap/revoke operation is a call into the original, unmodified modules at the
 repo root:
 
-    file_crypto.py       generate_dek / encrypt_file / decrypt_file
+    file_crypto.py       decrypt_file                             (demo shortcuts only)
     users.py             User.wrap_key / User.unwrap_key
-    naive_revocation.py  Server / upload_and_share / try_decrypt_as / naive_revoke
-    key_tree.py          upload_with_tree / try_decrypt_with_tree / revoke_bob
-    pre_sharing.py       encrypt_dek_for_owner / create_kfrags / server_reencrypt
+    naive_revocation.py  Server / try_decrypt_as / naive_revoke   (demo shortcuts only)
+    key_tree.py          try_decrypt_with_tree / revoke_bob       (demo shortcuts only)
+    pre_sharing.py       server_reencrypt (the proxy step) + kfrag verification
 
 What this layer *does* add is persistence: those modules keep state in memory
 (a `Server` instance, module-level dicts), and an HTTP backend needs that state
 to survive across requests.  So each function here rehydrates the in-memory
 structures the original code expects, calls it, then writes the results back to
 SQLite and to disk.
+
+UPLOAD AND SHARE RUN ON THE CLIENT.  Since the client-side upload refactor the
+server never encrypts a file, never generates a DEK, never wraps a key and
+never mints a kfrag.  owner_client.py does all of that on the owner's machine
+and the *_store_* functions below only validate and write down what they are
+handed: ciphertext, wrapped keys, capsules and kfrags.  The only server-side
+code that still decrypts anything is the quarantined demo-shortcut path.
 """
 
 import base64
@@ -31,9 +38,9 @@ from django.conf import settings
 # --- the pre-existing, unmodified modules -----------------------------------
 import key_tree
 import pre_sharing
-from file_crypto import decrypt_file, encrypt_file, generate_dek
-from key_tree import try_decrypt_with_tree, upload_with_tree
-from naive_revocation import Server, naive_revoke, try_decrypt_as, upload_and_share
+from file_crypto import decrypt_file
+from key_tree import try_decrypt_with_tree
+from naive_revocation import Server, naive_revoke, try_decrypt_as
 from users import User
 
 from .models import File, PREFile, PREGrant, TreeState, UserAccount, WrappedKey
@@ -157,9 +164,38 @@ def require_users(usernames: list[str]) -> list[User]:
     return [load_user(name) for name in usernames]
 
 
+def require_registered(usernames: list[str]) -> None:
+    """Check every username exists WITHOUT loading anybody's private key.
+
+    require_users() rebuilds full users.User objects, which parses each
+    private key.  The upload and share endpoints only store what a client
+    computed, so they must not touch a private key at all -- this is the
+    existence check on its own.
+    """
+    known = set(
+        UserAccount.objects.filter(username__in=usernames).values_list("username", flat=True)
+    )
+    missing = [name for name in usernames if name not in known]
+    if missing:
+        raise VaultError(f"unknown user(s): {', '.join(sorted(missing))} -- register via POST /api/users/")
+
+
 def clear_user_cache() -> None:
     """Drop the in-process User cache. Used by tests between cases."""
     _USER_CACHE.clear()
+
+
+def umbral_public_key_b64(username: str) -> str | None:
+    """Return `username`'s Umbral PUBLIC key, base64, or None if they have none.
+
+    The PRE half of the key directory: an owner minting a kfrag on their own
+    machine needs the recipient's Umbral public key.  Read straight from the
+    stored public key -- never derived from the secret key.
+    """
+    account = UserAccount.objects.filter(username=username).first()
+    if account is None or not account.umbral_public_key:
+        return None
+    return base64.b64encode(bytes(account.umbral_public_key)).decode()
 
 
 def public_key_pem(username: str) -> str:
@@ -244,24 +280,29 @@ def _persist_server(file: File, server: Server) -> None:
     ])
 
 
-def naive_upload(file_id: str, owner: str, plaintext: bytes, recipients: list[str]) -> File:
-    """POST /api/naive/upload/ -> delegates to naive_revocation.upload_and_share.
+def naive_store_upload(file_id: str, owner: str, blob: bytes,
+                       wrapped_keys: dict[str, bytes]) -> File:
+    """POST /api/naive/upload/ -- store an upload the OWNER'S CLIENT encrypted.
 
-    The owner is always wrapped for, whether or not they were listed as a
-    recipient.  Revocation in this mechanism is a CLIENT-side operation:
-    owner_client.revoke_naive() has to unwrap the DEK with the owner's own key
-    before it can re-encrypt under a new one.  An owner holding no key could
-    therefore never revoke anybody -- and could not read their own file either.
-    pre_upload() already seals the DEK under the owner's key for exactly this
-    reason; this keeps the naive mechanism consistent with it.
+    This function performs NO cryptography.  owner_client.upload_naive() has
+    already run naive_revocation.upload_and_share() on the owner's machine:
+    it generated the DEK, encrypted the file and wrapped the DEK once per
+    recipient with that recipient's PUBLIC key.  The server receives the
+    finished ciphertext and the wrapped keys and writes them down.  It never
+    sees the plaintext and never sees the DEK.
+
+    The owner must be among the wrapped keys.  Revocation and sharing in this
+    mechanism are client-side operations that start by unwrapping the DEK with
+    the owner's own key, so an owner holding no key could never revoke or
+    share -- and could not read their own file either.
     """
-    recipients = list(dict.fromkeys([owner, *recipients]))
-    recipient_users = require_users(recipients)
-
-    server = Server()
-    # The original function generates the DEK, encrypts the file and wraps the
-    # DEK once per recipient with RSA-OAEP. We add nothing to that.
-    upload_and_share(server, file_id, plaintext, recipient_users)
+    if not blob:
+        raise VaultError("the uploaded ciphertext is empty")
+    if owner not in wrapped_keys:
+        raise VaultError(
+            f"the owner ('{owner}') must hold a wrapped key for '{file_id}' -- "
+            f"without one they could never revoke or share")
+    require_registered(list(wrapped_keys))
 
     file = File.objects.create(
         file_id=file_id,
@@ -269,8 +310,36 @@ def naive_upload(file_id: str, owner: str, plaintext: bytes, recipients: list[st
         storage_path=new_storage_path(File.NAIVE),
         mechanism=File.NAIVE,
     )
-    _persist_server(file, server)
+    write_blob(file.storage_path, blob)
+    WrappedKey.objects.bulk_create([
+        WrappedKey(file=file, recipient_username=name, wrapped_key=wrapped)
+        for name, wrapped in wrapped_keys.items()
+    ])
     return file
+
+
+def naive_store_share(file: File, owner: str, recipient: str, wrapped_key: bytes) -> WrappedKey:
+    """POST /api/naive/share/ -- add ONE recipient after upload. No crypto.
+
+    owner_client.share_naive() unwrapped the DEK with the owner's own private
+    key and wrapped it again under the new recipient's PUBLIC key, all on the
+    owner's machine.  The server stores that one extra wrapped key.
+
+    Note what sharing does NOT do: the file is not re-encrypted, the DEK does
+    not change and nobody else's wrapped key is touched.  Adding a recipient
+    costs one unwrap and one wrap however large the group is -- it is REMOVING
+    one that is expensive in this mechanism.
+    """
+    if owner != file.owner_username:
+        raise VaultError(f"only the owner ('{file.owner_username}') may share this file")
+    if file.wrapped_keys.filter(recipient_username=recipient).exists():
+        raise VaultError(f"'{recipient}' already has access to '{file.file_id}'")
+    if not wrapped_key:
+        raise VaultError("the wrapped key is empty")
+    require_registered([recipient])
+
+    return WrappedKey.objects.create(
+        file=file, recipient_username=recipient, wrapped_key=wrapped_key)
 
 
 def naive_download(file: File, username: str) -> bytes | None:
@@ -414,8 +483,7 @@ def naive_revoke_user(file: File, revoke_username: str, plaintext: bytes) -> flo
 _TREE_LOCK = threading.Lock()
 
 # The tree's SHAPE, captured at import before anything mutates the module.
-# Node names: root/n1/n2/alice/bob/carol/dave. Paths: user -> [leaf, branch, root].
-DEFAULT_NODE_NAMES = list(key_tree.node_keys)
+# Paths: user -> [leaf, branch, root].
 DEFAULT_PATHS = copy.deepcopy(key_tree.known_paths)
 
 # revoke_bob() hardcodes the user it removes and the branch it rotates.
@@ -501,31 +569,50 @@ def _load_branch_keys(file: File) -> dict[str, bytes]:
     }
 
 
-def tree_upload(file_id: str, owner: str, plaintext: bytes, recipients: list[str]) -> File:
-    """POST /api/tree/upload/ -> delegates to key_tree.upload_with_tree.
+def tree_store_upload(
+    file_id: str,
+    owner: str,
+    blob: bytes,
+    wrapped_for_branch: dict[str, bytes],
+    branch_keys: dict[str, bytes],
+    known_paths: dict[str, list[str]],
+) -> File:
+    """POST /api/tree/upload/ -- store an upload the OWNER'S CLIENT encrypted.
+
+    Like naive_store_upload this runs NO cryptography: owner_client.upload_tree()
+    generated this file's node keys and ran key_tree.upload_with_tree() on the
+    owner's machine.  The server never sees the plaintext.
 
     Access in this mechanism is granted by POSITION IN THE TREE, not by a
-    per-user wrapped key, so recipients must be existing tree members
-    (alice/bob/carol/dave).  We give each file its own freshly generated node
-    keys -- otherwise rotating a branch for one file would break every other
-    file that had wrapped its DEK under the old branch key.
+    per-user wrapped key, so the submitted members must be existing tree
+    members (alice/bob/carol/dave) on their real paths.  Each file carries its
+    own node keys -- otherwise rotating a branch for one file would break every
+    other file that had wrapped its DEK under the old branch key.
+
+    The branch keys arrive in the body because key_tree.py has no notion of
+    client key custody: the server has to hand a member their branch key on
+    download.  That is the documented tree limitation (BACKEND.md 5a), it is
+    unchanged by client-side upload, and it means the server can still decrypt
+    a TREE file from what it stores -- it is just no longer handed the
+    plaintext.  Only the branch keys are stored: key_tree generates leaf and
+    root keys too but never uses them, so they stay on the owner's machine.
     """
-    unknown = [name for name in recipients if name not in DEFAULT_PATHS]
+    if not blob:
+        raise VaultError("the uploaded ciphertext is empty")
+
+    unknown = [name for name in known_paths if name not in DEFAULT_PATHS]
     if unknown:
         raise VaultError(
             f"not in the key tree: {', '.join(sorted(unknown))} "
             f"(tree members are {', '.join(sorted(DEFAULT_PATHS))})"
         )
-
-    session = _TreeSession(
-        # Fresh AES key per node, produced by the existing generate_dek().
-        node_keys={name: generate_dek() for name in DEFAULT_NODE_NAMES},
-        # Only the requested recipients get a path -> everyone else is DENIED.
-        known_paths={name: list(DEFAULT_PATHS[name]) for name in recipients},
-    )
-
-    with tree_state(session):
-        blob, wrapped_for_branch = upload_with_tree(plaintext)
+    wrong = [name for name, path in known_paths.items() if list(path) != DEFAULT_PATHS[name]]
+    if wrong:
+        raise VaultError(f"wrong tree path submitted for: {', '.join(sorted(wrong))}")
+    if not known_paths:
+        raise VaultError("a tree upload needs at least one member")
+    if set(wrapped_for_branch) != TREE_BRANCHES or set(branch_keys) != TREE_BRANCHES:
+        raise VaultError(f"expected exactly the branches {sorted(TREE_BRANCHES)}")
 
     file = File.objects.create(
         file_id=file_id,
@@ -535,7 +622,8 @@ def tree_upload(file_id: str, owner: str, plaintext: bytes, recipients: list[str
     )
     write_blob(file.storage_path, blob)
     _save_branch_keys(file, wrapped_for_branch)
-    _save_tree_session(file, session)
+    _save_tree_session(
+        file, _TreeSession(dict(branch_keys), {n: list(p) for n, p in known_paths.items()}))
     return file
 
 
@@ -696,21 +784,42 @@ def tree_revoke_user(file: File, revoke_username: str, plaintext: bytes) -> floa
 #             changes for anybody.
 
 
-def pre_upload(file_id: str, owner: str, plaintext: bytes, recipients: list[str]) -> File:
-    """POST /api/pre/upload/ -> file_crypto for the file, pre_sharing for the DEK.
+def pre_store_upload(
+    file_id: str,
+    owner: str,
+    blob: bytes,
+    capsule: bytes,
+    dek_ciphertext: bytes,
+    owner_public_key: bytes,
+) -> File:
+    """POST /api/pre/upload/ -- store an upload the OWNER'S CLIENT encrypted.
 
-    The file is encrypted exactly as in the other two mechanisms: a DEK from
-    generate_dek(), used with encrypt_file().  What differs is that the DEK is
-    then sealed ONCE under the owner's Umbral public key instead of being
-    wrapped once per recipient.
+    owner_client.upload_pre() encrypted the file exactly as the other two
+    mechanisms do -- a DEK from generate_dek(), used with encrypt_file() --
+    and then sealed that DEK ONCE under the owner's own Umbral public key.
+    All of it happened on the owner's machine.  The server receives ciphertext,
+    a capsule and an encrypted DEK; it runs no encryption, loads no secret key
+    and never sees the DEK.
+
+    Two integrity checks, neither of which needs a secret: the capsule must
+    parse, and the submitted owner public key must be the one registered for
+    `owner` -- otherwise anyone could upload a file "owned" by alice that only
+    they can open.
     """
-    require_users([owner])
+    if not blob:
+        raise VaultError("the uploaded ciphertext is empty")
+    require_registered([owner])
 
-    dek = generate_dek()
-    blob = encrypt_file(plaintext, dek)
-
-    owner_pk = load_umbral_public_key(owner)
-    capsule, dek_ciphertext = pre_sharing.encrypt_dek_for_owner(dek, owner_pk)
+    registered_pk = pre_sharing.public_key_to_bytes(load_umbral_public_key(owner))
+    if bytes(owner_public_key) != registered_pk:
+        raise VaultError(
+            f"the submitted owner public key is not the one registered for '{owner}'")
+    try:
+        pre_sharing.capsule_from_bytes(bytes(capsule))
+    except Exception:
+        raise VaultError("the submitted capsule is not a valid Umbral capsule")
+    if not dek_ciphertext:
+        raise VaultError("the encrypted DEK is empty")
 
     file = File.objects.create(
         file_id=file_id,
@@ -721,25 +830,24 @@ def pre_upload(file_id: str, owner: str, plaintext: bytes, recipients: list[str]
     write_blob(file.storage_path, blob)
     PREFile.objects.create(
         file=file,
-        capsule=pre_sharing.capsule_to_bytes(capsule),
-        dek_ciphertext=dek_ciphertext,
-        owner_public_key=pre_sharing.public_key_to_bytes(owner_pk),
+        capsule=bytes(capsule),
+        dek_ciphertext=bytes(dek_ciphertext),
+        owner_public_key=registered_pk,
     )
-
-    for recipient in recipients:
-        pre_share(file, owner, recipient)
     return file
 
 
-def pre_share(file: File, owner: str, recipient: str) -> PREGrant:
-    """POST /api/pre/share/ -> delegates to pre_sharing.create_kfrags.
+def pre_store_grant(file: File, owner: str, recipient: str, kfrag: bytes) -> PREGrant:
+    """POST /api/pre/share/ -- store a kfrag the OWNER'S CLIENT minted.
 
-    Generating a kfrag needs the OWNER'S Umbral SECRET key, so this is the one
-    PRE operation that touches a private key server-side.  That is the same
-    scope boundary that already applies to uploads in this project: owner-side
-    setup runs on the server, while the two paths that matter for the security
-    claim -- the proxy step and revocation -- touch no private key at all.
-    See BACKEND.md section 5a / 6.
+    Generating a kfrag needs the OWNER'S Umbral SECRET key, so it happens on
+    the owner's machine (owner_client.share_pre).  The server is handed the
+    finished kfrag and stores it.  It loads NO secret key here.
+
+    The one check that involves the kfrag is a signature verification against
+    PUBLIC keys only: the kfrag must have been signed by this file's owner and
+    aimed at this recipient.  That stops a caller planting a kfrag that was
+    minted by somebody else, or for somebody else.
 
     Note what sharing does NOT do: it does not re-encrypt the file, does not
     change the DEK, and does not touch the capsule or anyone else's grant.
@@ -751,16 +859,22 @@ def pre_share(file: File, owner: str, recipient: str) -> PREGrant:
     if PREGrant.objects.filter(file=file, recipient_username=recipient).exists():
         raise VaultError(f"'{recipient}' already has access to '{file.file_id}'")
 
-    require_users([recipient])
-    owner_sk = load_umbral_secret_key(owner)
-    owner_pk = owner_sk.public_key()
+    require_registered([recipient])
+    owner_pk = pre_sharing.public_key_from_bytes(bytes(file.pre_state.owner_public_key))
     recipient_pk = load_umbral_public_key(recipient)
 
-    kfrag = pre_sharing.create_kfrags(owner_sk, owner_pk, recipient_pk)[0]
+    try:
+        # PUBLIC keys only: verifying key, delegating key, receiving key.
+        pre_sharing.kfrag_from_bytes(bytes(kfrag)).verify(owner_pk, owner_pk, recipient_pk)
+    except Exception:
+        raise VaultError(
+            f"the submitted kfrag does not verify as a delegation from "
+            f"'{owner}' to '{recipient}'")
+
     return PREGrant.objects.create(
         file=file,
         recipient_username=recipient,
-        kfrag=pre_sharing.kfrag_to_bytes(kfrag),
+        kfrag=bytes(kfrag),
     )
 
 

@@ -13,8 +13,16 @@ GET  /api/files/                      list uploaded files and who can read them
 GET  /api/users/<name>/public-key/    the public key directory
 GET  /api/files/                      list uploaded files and who can read them
 
-POST /api/naive/upload/               naive_revocation.upload_and_share
-POST /api/tree/upload/                key_tree.upload_with_tree
+Uploading and sharing -- computed on the OWNER'S machine by owner_client.py:
+POST /api/naive/upload/               store ciphertext + one wrapped DEK per recipient
+POST /api/naive/share/                store one more wrapped copy of the same DEK
+POST /api/tree/upload/                store ciphertext + per-branch wrapped DEKs
+POST /api/pre/upload/                 store ciphertext + the sealed DEK (capsule)
+POST /api/pre/share/                  store a kfrag (verified with public keys)
+POST /api/pre/revoke/                 delete a kfrag. No crypto.
+                                      None of these accepts a plaintext file and
+                                      none of them encrypts, wraps or loads a
+                                      private key.
 
 Reading and revoking -- the real, client-side paths:
 GET  /api/<mechanism>/file/<file_id>/?as_user=NAME
@@ -49,8 +57,10 @@ from .serializers import (
     PREShareSerializer,
     PREUploadSerializer,
     NaiveCommitRevokeSerializer,
+    NaiveShareSerializer,
+    NaiveUploadSerializer,
     TreeCommitRevokeSerializer,
-    UploadSerializer,
+    TreeUploadSerializer,
     UserAccountSerializer,
     UserRegisterSerializer,
 )
@@ -127,7 +137,13 @@ def public_key(request, username):
         pem = services.public_key_pem(username)
     except services.VaultError as exc:
         return _bad_request(exc)
-    return Response({"username": username, "public_key_pem": pem})
+    return Response({
+        "username": username,
+        "public_key_pem": pem,
+        # The PRE half of the directory: owner_client.share_pre() needs the
+        # recipient's Umbral PUBLIC key to mint a kfrag on the owner's machine.
+        "umbral_public_key_b64": services.umbral_public_key_b64(username),
+    })
 
 
 @api_view(["GET"])
@@ -143,30 +159,58 @@ def files(request):
 
 @api_view(["POST"])
 def naive_upload(request):
-    """Encrypt a file once and wrap its DEK separately for each recipient.
+    """Store a file the owner's client ALREADY ENCRYPTED. Runs no crypto.
 
-    Delegates to naive_revocation.upload_and_share().  The resulting blob goes
-    to media/naive/<uuid>.bin and one WrappedKey row is written per recipient.
+    owner_client.upload_naive() ran naive_revocation.upload_and_share() on the
+    owner's machine.  This view receives the ciphertext and one wrapped DEK per
+    recipient; the blob goes to media/naive/<uuid>.bin and one WrappedKey row
+    is written per recipient.  There is no `file` field any more -- a plaintext
+    upload is rejected by the serializer.
     """
-    serializer = UploadSerializer(data=request.data)
+    serializer = NaiveUploadSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
     data = serializer.validated_data
 
-    upload = data["file"]
-    file_id = data.get("file_id") or upload.name
-
     try:
         with transaction.atomic():
-            file = services.naive_upload(
-                file_id=file_id,
+            file = services.naive_store_upload(
+                file_id=data["file_id"],
                 owner=data["owner"],
-                plaintext=upload.read(),
-                recipients=data["recipients"],
+                blob=data["blob_b64"],
+                wrapped_keys=data["wrapped_keys"],
             )
     except services.VaultError as exc:
         return _bad_request(exc)
 
     return Response(_file_summary(file), status=status.HTTP_201_CREATED)
+
+
+@api_view(["POST"])
+def naive_share(request):
+    """POST /api/naive/share/ -- add one recipient after upload. Runs no crypto.
+
+    The owner's client unwrapped the DEK with the owner's own key and wrapped
+    it for the new recipient's public key.  This stores that one wrapped key;
+    the file, the DEK and everyone else's keys are untouched.
+    """
+    serializer = NaiveShareSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    data = serializer.validated_data
+
+    file, error = _require_file(data["file_id"], File.NAIVE)
+    if error is not None:
+        return error
+
+    try:
+        with transaction.atomic():
+            services.naive_store_share(
+                file, data["owner"], data["recipient"], data["wrapped_key_b64"])
+    except services.VaultError as exc:
+        return _bad_request(exc)
+
+    summary = _file_summary(file)
+    summary["shared_with"] = data["recipient"]
+    return Response(summary, status=status.HTTP_201_CREATED)
 
 
 @api_view(["GET"])
@@ -244,26 +288,26 @@ def naive_demo_revoke_shortcut(request):
 
 @api_view(["POST"])
 def tree_upload(request):
-    """Encrypt a file and wrap its DEK once per BRANCH of the key tree.
+    """Store a tree file the owner's client ALREADY ENCRYPTED. Runs no crypto.
 
-    Delegates to key_tree.upload_with_tree().  Recipients must be tree members
-    (alice/bob/carol/dave); each file gets its own freshly generated node keys
-    so that rotating a branch later only affects this file.
+    owner_client.upload_tree() generated this file's node keys and ran
+    key_tree.upload_with_tree() on the owner's machine.  Members must be tree
+    members (alice/bob/carol/dave); each file carries its own branch keys so
+    that rotating a branch later only affects this file.
     """
-    serializer = UploadSerializer(data=request.data)
+    serializer = TreeUploadSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
     data = serializer.validated_data
 
-    upload = data["file"]
-    file_id = data.get("file_id") or upload.name
-
     try:
         with transaction.atomic():
-            file = services.tree_upload(
-                file_id=file_id,
+            file = services.tree_store_upload(
+                file_id=data["file_id"],
                 owner=data["owner"],
-                plaintext=upload.read(),
-                recipients=data["recipients"],
+                blob=data["blob_b64"],
+                wrapped_for_branch=data["wrapped_for_branch"],
+                branch_keys=data["branch_keys"],
+                known_paths=data["known_paths"],
             )
     except services.VaultError as exc:
         return _bad_request(exc)
@@ -340,27 +384,28 @@ def tree_demo_revoke_shortcut(request):
 
 @api_view(["POST"])
 def pre_upload(request):
-    """Encrypt a file, then seal its DEK ONCE under the owner's Umbral key.
+    """Store a PRE file the owner's client ALREADY ENCRYPTED. Runs no crypto.
 
-    The file encryption is identical to the other mechanisms (file_crypto).
-    The difference is the DEK: instead of N RSA-wrapped copies (naive) or one
-    per branch (tree), there is a single capsule that never has to be rewritten
-    -- not when someone is added, and not when someone is revoked.
+    The file encryption is identical to the other mechanisms (file_crypto),
+    and it happened on the owner's machine.  The difference is the DEK: instead
+    of N RSA-wrapped copies (naive) or one per branch (tree), there is a single
+    capsule that never has to be rewritten -- not when someone is added, and
+    not when someone is revoked.  The server stores that capsule; it cannot
+    open it.
     """
     serializer = PREUploadSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
     data = serializer.validated_data
 
-    upload = data["file"]
-    file_id = data.get("file_id") or upload.name
-
     try:
         with transaction.atomic():
-            file = services.pre_upload(
-                file_id=file_id,
+            file = services.pre_store_upload(
+                file_id=data["file_id"],
                 owner=data["owner"],
-                plaintext=upload.read(),
-                recipients=data.get("recipients") or [],
+                blob=data["blob_b64"],
+                capsule=data["capsule_b64"],
+                dek_ciphertext=data["dek_ciphertext_b64"],
+                owner_public_key=data["owner_public_key_b64"],
             )
     except services.VaultError as exc:
         return _bad_request(exc)
@@ -370,15 +415,15 @@ def pre_upload(request):
 
 @api_view(["POST"])
 def pre_share(request):
-    """Grant one recipient access by storing a kfrag for them.
+    """Grant one recipient access by storing a kfrag the owner's client minted.
 
-    Delegates to pre_sharing.create_kfrags().  Sharing is purely additive: it
-    writes one row and touches nothing else -- not the file, not the DEK, not
-    the capsule, not anyone else's grant.
+    Sharing is purely additive: it writes one row and touches nothing else --
+    not the file, not the DEK, not the capsule, not anyone else's grant.
 
-    This is the one PRE operation that uses the owner's Umbral SECRET key
-    server-side, the same owner-side-setup boundary that already applies to
-    uploads.  See BACKEND.md 6 for the honest accounting of that.
+    The kfrag is generated on the OWNER'S machine (owner_client.share_pre),
+    because minting one needs the owner's Umbral SECRET key.  This view loads
+    no secret key at all: it verifies the kfrag's signature against public
+    keys and stores it.
     """
     serializer = PREShareSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
@@ -390,7 +435,8 @@ def pre_share(request):
 
     try:
         with transaction.atomic():
-            services.pre_share(file, data["owner"], data["recipient"])
+            services.pre_store_grant(
+                file, data["owner"], data["recipient"], data["kfrag_b64"])
     except services.VaultError as exc:
         return _bad_request(exc)
 
