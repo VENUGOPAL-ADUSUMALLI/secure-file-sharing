@@ -1,0 +1,66 @@
+# The deployed shape of the server, on one machine:
+#
+#   web    the Django API (gunicorn)          <- on AWS: ECS / EC2
+#   db     PostgreSQL                         <- on AWS: RDS
+#   minio  an S3-compatible object store      <- on AWS: S3
+#
+#   cp .env.example .env        # then set DJANGO_SECRET_KEY
+#   docker compose up --build
+#
+# The API is then at http://127.0.0.1:8000/api/ .  See DEPLOY.md.
+
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: vault
+      POSTGRES_PASSWORD: vault
+      POSTGRES_DB: vault
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vault -d vault"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  minio:
+    image: minio/minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    volumes:
+      - blob-data:/data
+    ports:
+      - "9001:9001"        # MinIO's own web console, to look at the bucket
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # Creates the bucket once, then exits.
+  create-bucket:
+    image: minio/mc
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      sh -c "mc alias set store http://minio:9000 minioadmin minioadmin
+      && mc mb --ignore-existing store/vault-blobs"
+
+  web:
+    build: .
+    env_file: .env
+    depends_on:
+      db:
+        condition: service_healthy
+      create-bucket:
+        condition: service_completed_successfully
+    ports:
+      - "8000:8000"
+
+volumes:
+  db-data:
+  blob-data:

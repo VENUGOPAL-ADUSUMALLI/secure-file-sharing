@@ -6,10 +6,10 @@ Mirrors the scenario in naive_revocation.py's __main__ block:
     -> Alice and Carol still read it, Bob cannot.
 Here every step is a real request against the DRF endpoints.
 
-Revocation goes through the PRIMARY path: owner_client.py's two-step
-fetch -> local re-encrypt -> commit flow, in which the server never receives
-plaintext.  The server-side demo shortcut is exercised by exactly one test,
-test_demo_shortcut_not_for_production, and by nothing else.
+Everything goes through the client scripts: owner_client.py uploads, shares
+and revokes (fetch -> local re-encrypt -> commit), recipient_client.py reads.
+The server never receives plaintext and holds no private key; there is no
+server-side way to decrypt a file, and no test that tries.
 """
 
 import base64
@@ -17,6 +17,7 @@ from pathlib import Path
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 
+import client_keystore
 from vault import services
 from vault.models import File, WrappedKey
 
@@ -35,9 +36,8 @@ class NaiveUploadShareTests(VaultAPITestCase):
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(response.data["mechanism"], File.NAIVE)
         self.assertEqual(response.data["recipients"], ["Alice", "Bob", "Carol"])
-        # Naive means one wrapped key per person, no branches.
+        # Naive means one wrapped key per person.
         self.assertEqual(WrappedKey.objects.count(), 3)
-        self.assertEqual(response.data["branches"], [])
 
     def test_stored_blob_is_ciphertext_not_plaintext(self):
         """The server on disk must never hold anything readable."""
@@ -111,6 +111,8 @@ class NaiveRevocationTests(VaultAPITestCase):
 
         self.revoke("naive", "report.pdf", "Bob")
 
+        # A re-encrypted file is a NEW blob; the row now points at it.
+        file.refresh_from_db()
         blob_after = (Path(self.media_root) / file.storage_path).read_bytes()
         alice_key_after = bytes(WrappedKey.objects.get(recipient_username="Alice").wrapped_key)
 
@@ -179,12 +181,12 @@ class NaiveEndToEndEncryptionTests(VaultAPITestCase):
         # An exact field whitelist: there is no channel for plaintext.
         self.assertEqual(
             set(commits[0]),
-            {"file_id", "owner", "revoked", "blob_b64", "wrapped_keys"},
+            {"file_id", "revoked", "blob_b64", "wrapped_keys"},
         )
         self.assertNotIn(CONTENT, base64.b64decode(commits[0]["blob_b64"]))
 
     def test_fetch_gives_the_owner_no_other_users_key_material(self):
-        response = self.client.get("/api/naive/file/report.pdf/", {"as_user": "Alice"})
+        response = self.api("Alice").get("/api/naive/file/report.pdf/")
 
         self.assertEqual(response.status_code, 200)
         own = base64.b64decode(response.data["wrapped_key_b64"])
@@ -196,12 +198,12 @@ class NaiveEndToEndEncryptionTests(VaultAPITestCase):
 
     def test_fetch_denies_a_non_recipient(self):
         self.register("Dave")
-        response = self.client.get("/api/naive/file/report.pdf/", {"as_user": "Dave"})
+        response = self.api("Dave").get("/api/naive/file/report.pdf/")
 
         self.assertEqual(response.status_code, 403)
 
     def test_non_owner_recipient_gets_only_their_own_key(self):
-        response = self.client.get("/api/naive/file/report.pdf/", {"as_user": "Carol"})
+        response = self.api("Carol").get("/api/naive/file/report.pdf/")
 
         self.assertEqual(response.status_code, 200)
         self.assertIn("wrapped_key_b64", response.data)
@@ -217,10 +219,9 @@ class NaiveCommitValidationTests(VaultAPITestCase):
         self.register("Alice", "Bob", "Carol", "Dave")
         self.upload("naive", "report.pdf", "Alice", ["Alice", "Bob", "Carol"])
 
-    def commit(self, **overrides):
+    def commit(self, as_user="Alice", **overrides):
         body = {
             "file_id": "report.pdf",
-            "owner": "Alice",
             "revoked": "Bob",
             "blob_b64": base64.b64encode(b"pretend new ciphertext").decode(),
             "wrapped_keys": {
@@ -229,7 +230,7 @@ class NaiveCommitValidationTests(VaultAPITestCase):
             },
         }
         body.update(overrides)
-        return self.client.post("/api/naive/commit-revoke/", body, format="json")
+        return self.api(as_user).post("/api/naive/commit-revoke/", body, format="json")
 
     def test_rejects_a_commit_that_smuggles_in_an_extra_recipient(self):
         response = self.commit(wrapped_keys={
@@ -242,7 +243,7 @@ class NaiveCommitValidationTests(VaultAPITestCase):
         self.assertIn("do not match the expected set", response.data["detail"])
 
     def test_rejects_a_commit_from_someone_who_is_not_the_owner(self):
-        response = self.commit(owner="Carol")
+        response = self.commit(as_user="Carol")
 
         self.assertEqual(response.status_code, 400)
         self.assertIn("only the owner", response.data["detail"])
@@ -281,16 +282,17 @@ class NaiveEdgeCaseTests(VaultAPITestCase):
     def test_download_unknown_file_is_rejected(self):
         import owner_client
 
+        self.register("Alice")
         with self.assertRaises(owner_client.OwnerClientError) as caught:
             self.download("nope.pdf", "Alice")
         self.assertIn("no such file", str(caught.exception))
 
-    def test_fetch_without_as_user_is_400(self):
+    def test_fetch_without_a_login_is_401(self):
         self.register("Alice")
         self.upload("naive", "report.pdf", "Alice", ["Alice"])
 
         response = self.client.get("/api/naive/file/report.pdf/")
-        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.status_code, 401)
 
     def test_download_as_a_stranger_is_denied(self):
         """Mallory is not even registered: the fetch 403s before any key is
@@ -302,15 +304,19 @@ class NaiveEdgeCaseTests(VaultAPITestCase):
 
     def test_duplicate_registration_is_rejected(self):
         self.register("Alice")
-        response = self.client.post("/api/users/", {"username": "Alice"}, format="json")
+        response = self.client.post(
+            "/api/users/",
+            {"username": "Alice", **client_keystore.public_material("Alice")},
+            format="json")
         self.assertEqual(response.status_code, 400)
+        self.assertIn("already registered", response.data["detail"])
 
     def test_files_listing_reports_current_recipients(self):
         self.register("Alice", "Bob")
         self.upload("naive", "report.pdf", "Alice", ["Alice", "Bob"])
         self.revoke("naive", "report.pdf", "Bob")
 
-        listing = self.client.get("/api/files/").data
+        listing = self.api("Alice").get("/api/files/").data
         self.assertEqual(len(listing), 1)
         self.assertEqual(listing[0]["recipients"], ["Alice"])
 
@@ -334,7 +340,7 @@ class NaiveClientSideUploadTests(VaultAPITestCase):
         uploads = self.posted("/naive/upload/")
         self.assertEqual(len(uploads), 1)
         # An exact field whitelist: there is no channel for a plaintext file.
-        self.assertEqual(set(uploads[0]), {"file_id", "owner", "blob_b64", "wrapped_keys"})
+        self.assertEqual(set(uploads[0]), {"file_id", "blob_b64", "wrapped_keys"})
         self.assertEqual(sorted(uploads[0]["wrapped_keys"]), ["Alice", "Bob", "Carol"])
         self.assertNotIn(CONTENT, base64.b64decode(uploads[0]["blob_b64"]))
 
@@ -343,7 +349,7 @@ class NaiveClientSideUploadTests(VaultAPITestCase):
 
         # Recover the real DEK out-of-band, then search the wire for it.
         own = WrappedKey.objects.get(recipient_username="Alice")
-        dek = services.load_user("Alice").unwrap_key(bytes(own.wrapped_key))
+        dek = client_keystore.load_user("Alice").unwrap_key(bytes(own.wrapped_key))
 
         self.assertNotIn(base64.b64encode(dek).decode(), self.transport.sent_bodies_as_text())
 
@@ -351,9 +357,10 @@ class NaiveClientSideUploadTests(VaultAPITestCase):
         """Replay a client-built body with every key loader and cipher disabled."""
         self.upload("naive", "a.pdf", "Alice", ["Alice", "Bob", "Carol"])
         body = dict(self.posted("/naive/upload/")[0], file_id="b.pdf")
+        alice = self.api("Alice")
 
         with self.server_may_not_touch_keys_or_crypto():
-            response = self.client.post("/api/naive/upload/", body, format="json")
+            response = alice.post("/api/naive/upload/", body, format="json")
 
         self.assertEqual(response.status_code, 201, response.data)
         self.assertServerCannotEncrypt()
@@ -362,10 +369,10 @@ class NaiveClientSideUploadTests(VaultAPITestCase):
 
     def test_a_plaintext_file_upload_is_rejected(self):
         """The old multipart upload -- "here is my file, encrypt it for me"."""
-        response = self.client.post(
+        response = self.api("Alice").post(
             "/api/naive/upload/",
             {"file": SimpleUploadedFile("report.pdf", CONTENT),
-             "file_id": "report.pdf", "owner": "Alice", "recipients": "Alice,Bob"},
+             "file_id": "report.pdf", "recipients": "Alice,Bob"},
             format="multipart",
         )
 
@@ -384,7 +391,7 @@ class NaiveClientSideUploadTests(VaultAPITestCase):
         body = dict(self.posted("/naive/upload/")[0], file_id="b.pdf")
         del body["wrapped_keys"]["Alice"]
 
-        response = self.client.post("/api/naive/upload/", body, format="json")
+        response = self.api("Alice").post("/api/naive/upload/", body, format="json")
 
         self.assertEqual(response.status_code, 400)
         self.assertIn("owner", response.data["detail"])
@@ -427,7 +434,7 @@ class NaiveShareAfterUploadTests(VaultAPITestCase):
 
     def test_share_never_sends_plaintext_or_the_dek(self):
         own = WrappedKey.objects.get(recipient_username="Alice")
-        dek = services.load_user("Alice").unwrap_key(bytes(own.wrapped_key))
+        dek = client_keystore.load_user("Alice").unwrap_key(bytes(own.wrapped_key))
         self.transport.sent.clear()
 
         self.share("naive", "report.pdf", "Dave")
@@ -440,22 +447,23 @@ class NaiveShareAfterUploadTests(VaultAPITestCase):
 
         shares = self.posted("/naive/share/")
         self.assertEqual(len(shares), 1)
-        self.assertEqual(set(shares[0]), {"file_id", "owner", "recipient", "wrapped_key_b64"})
+        self.assertEqual(set(shares[0]), {"file_id", "recipient", "wrapped_key_b64"})
 
     def test_the_share_endpoint_loads_no_private_key_and_runs_no_crypto(self):
         """Do the owner's job by hand, then post it with the server locked down."""
         import owner_client
 
         own = WrappedKey.objects.get(recipient_username="Alice")
-        dek = services.load_user("Alice").unwrap_key(bytes(own.wrapped_key))
+        dek = client_keystore.load_user("Alice").unwrap_key(bytes(own.wrapped_key))
         dave = owner_client.wrap_only_user("Dave", services.public_key_pem("Dave"))
         body = {
-            "file_id": "report.pdf", "owner": "Alice", "recipient": "Dave",
+            "file_id": "report.pdf", "recipient": "Dave",
             "wrapped_key_b64": base64.b64encode(dave.wrap_key(dek)).decode(),
         }
+        alice = self.api("Alice")
 
         with self.server_may_not_touch_keys_or_crypto():
-            response = self.client.post("/api/naive/share/", body, format="json")
+            response = alice.post("/api/naive/share/", body, format="json")
 
         self.assertEqual(response.status_code, 201, response.data)
         self.assertCanRead("report.pdf", "Dave")
@@ -466,9 +474,10 @@ class NaiveShareAfterUploadTests(VaultAPITestCase):
         self.assertEqual(refused.status_code, 400)
         self.assertIn("not the owner", refused.data["detail"])
 
-        # And the server refuses on its own, whatever a client sends.
-        response = self.client.post("/api/naive/share/", {
-            "file_id": "report.pdf", "owner": "Bob", "recipient": "Dave",
+        # And the server refuses on its own, whatever a client sends -- even
+        # one that claims to be the owner in the request body.
+        response = self.api("Bob").post("/api/naive/share/", {
+            "file_id": "report.pdf", "owner": "Alice", "recipient": "Dave",
             "wrapped_key_b64": base64.b64encode(b"anything").decode(),
         }, format="json")
         self.assertEqual(response.status_code, 400)
@@ -480,8 +489,8 @@ class NaiveShareAfterUploadTests(VaultAPITestCase):
         self.assertEqual(refused.status_code, 400)
         self.assertIn("already has access", refused.data["detail"])
 
-        response = self.client.post("/api/naive/share/", {
-            "file_id": "report.pdf", "owner": "Alice", "recipient": "Bob",
+        response = self.api("Alice").post("/api/naive/share/", {
+            "file_id": "report.pdf", "recipient": "Bob",
             "wrapped_key_b64": base64.b64encode(b"anything").decode(),
         }, format="json")
         self.assertEqual(response.status_code, 400)
@@ -494,10 +503,11 @@ class NaiveShareAfterUploadTests(VaultAPITestCase):
         self.assertIn("Mallory", response.data["detail"])
 
     def test_wrong_mechanism_endpoint_is_rejected(self):
+        self.register("alice", "bob", "carol", "dave")
         self.upload("tree", "tree.pdf", "alice", ["alice", "bob", "carol", "dave"])
 
-        response = self.client.post("/api/naive/share/", {
-            "file_id": "tree.pdf", "owner": "alice", "recipient": "Dave",
+        response = self.api("alice").post("/api/naive/share/", {
+            "file_id": "tree.pdf", "recipient": "Dave",
             "wrapped_key_b64": base64.b64encode(b"anything").decode(),
         }, format="json")
 

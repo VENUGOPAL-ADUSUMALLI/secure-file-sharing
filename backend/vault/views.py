@@ -2,64 +2,92 @@
 HTTP layer for the vault API.
 
 Every view here is thin on purpose: validate input, look up the File row, call
-into services.py (which calls the ORIGINAL crypto modules), turn the result
-into a response.  There is no cryptography in this file.
+into services.py, turn the result into a response.  There is no cryptography
+in this file.
+
+WHO IS CALLING is always `request.user.username`, established by the caller's
+login token (vault/auth.py).  No view reads an identity from a request body or
+a query string -- there is no `owner` field and no `?as_user=` any more.
 
 Endpoint map
 ------------
-POST /api/users/                      register a username + generate its keypair
+Open (no login needed):
+POST /api/users/                      register a username with its PUBLIC keys
 GET  /api/users/                      list registered usernames
-GET  /api/files/                      list uploaded files and who can read them
 GET  /api/users/<name>/public-key/    the public key directory
+POST /api/users/public-keys/          the same, for many users in one request
+POST /api/auth/challenge/             login step 1: get a nonce to sign
+POST /api/auth/token/                 login step 2: signed nonce -> token
+
+Everything below requires `Authorization: Token <token>`:
 GET  /api/files/                      list uploaded files and who can read them
+GET  /api/files/<file_id>/            the same, for one file
 
 Uploading and sharing -- computed on the OWNER'S machine by owner_client.py:
 POST /api/naive/upload/               store ciphertext + one wrapped DEK per recipient
 POST /api/naive/share/                store one more wrapped copy of the same DEK
-POST /api/tree/upload/                store ciphertext + per-branch wrapped DEKs
+POST /api/tree/upload/                store ciphertext + a key tree of ciphertexts
+POST /api/tree/share/                 connect one newcomer to the key tree
 POST /api/pre/upload/                 store ciphertext + the sealed DEK (capsule)
 POST /api/pre/share/                  store a kfrag (verified with public keys)
 POST /api/pre/revoke/                 delete a kfrag. No crypto.
-                                      None of these accepts a plaintext file and
-                                      none of them encrypts, wraps or loads a
-                                      private key.
+POST /api/pre/proxy/<n>/kfrag/        T-of-N: store proxy n's kfrag fragment
+GET  /api/pre/proxy/<n>/cfrag/<id>/   T-of-N: proxy n re-encrypts for the caller
+POST /api/pre/proxy/<n>/revoke/       T-of-N: proxy n deletes its fragment
+POST /api/abe/authority/              publish ABE public parameters
+GET  /api/abe/authority/<owner>/      public parameters + attribute table
+POST /api/abe/grant/                  store a user's attribute key (sealed for them)
+POST /api/abe/upload/                 store ciphertext + a DEK sealed under a policy
+POST /api/abe/commit-revoke/          store an attribute revocation
 
-Reading and revoking -- the real, client-side paths:
-GET  /api/<mechanism>/file/<file_id>/?as_user=NAME
-                                      hand the caller their OWN key material
+Reading and revoking:
+GET  /api/<mechanism>/file/<file_id>/ hand the CALLER their own key material
                                       and the ciphertext. Read-only. Used by
-                                      BOTH recipient_client.py (to decrypt
-                                      locally) and owner_client.py (to revoke).
+                                      recipient_client.py (to decrypt locally)
+                                      and owner_client.py (to revoke).
 POST /api/<mechanism>/commit-revoke/  store what the owner computed locally.
-                                      NO crypto runs here and no plaintext is
-                                      ever accepted.
 
-There is deliberately NO plain /api/download/ endpoint: decrypting a file is
-the recipient's job, not the server's. See recipient_client.py.
+Large files (their CIPHERTEXT is too big to ride inside a JSON request):
+POST   /api/blobs/                    open an upload session
+PUT    /api/blobs/<id>/parts/<n>/     send part n of the ciphertext, raw bytes,
+                                      checked against its X-Content-SHA256
+POST   /api/blobs/<id>/complete/      confirm that every part arrived
+DELETE /api/blobs/<id>/               abandon a session
+GET    /api/blobs/file/<file_id>/     stream a file's CIPHERTEXT to a caller
+                                      who may read it
 
-The demo shortcuts, NOT the design -- server-side crypto, for curl only:
-POST /api/<mechanism>/demo-revoke-shortcut/
-GET  /api/<mechanism>/demo-download-shortcut/<file_id>/?as_user=NAME
+There is deliberately NO download endpoint that returns plaintext, and the
+server-side "demo shortcut" endpoints are gone: with no private keys on the
+server there is nothing left that could decrypt a naive or PRE file here.
 """
 
-import base64
-
 from django.db import transaction
+from django.http import StreamingHttpResponse
 from rest_framework import status
-from rest_framework.decorators import api_view
+from rest_framework.decorators import api_view, parser_classes, permission_classes
+from rest_framework.parsers import BaseParser
+from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
-from . import services
+from . import auth, blobs, services
 from .models import File, UserAccount
 from .serializers import (
-    DemoRevokeShortcutSerializer,
-    PRERevokeSerializer,
-    PREShareSerializer,
-    PREUploadSerializer,
+    ABEAuthoritySerializer,
+    ABECommitRevokeSerializer,
+    ABEGrantSerializer,
+    ABEUploadSerializer,
+    AuthChallengeSerializer,
+    AuthTokenSerializer,
+    BlobCompleteSerializer,
     NaiveCommitRevokeSerializer,
     NaiveShareSerializer,
     NaiveUploadSerializer,
+    PRERevokeSerializer,
+    PREShareSerializer,
+    PREUploadSerializer,
+    PublicKeysSerializer,
     TreeCommitRevokeSerializer,
+    TreeShareSerializer,
     TreeUploadSerializer,
     UserAccountSerializer,
     UserRegisterSerializer,
@@ -76,20 +104,29 @@ def _file_summary(file: File) -> dict:
         "storage_path": file.storage_path,
         "created_at": file.created_at,
         # naive: one entry per user. tree/pre: filled in below or left empty.
-        "recipients": sorted(r.recipient_username for r in rows if r.recipient_username),
-        # tree: ["n1", "n2"]. naive/pre: empty.
-        "branches": sorted(r.branch_id for r in rows if r.branch_id),
-        # tree only: users that still have a path down to a branch key.
-        "authorized": (
-            sorted(file.tree_state.known_paths) if file.mechanism == File.TREE else None
-        ),
+        "recipients": sorted(r.recipient_username for r in rows),
+        # tree only: the members of the key tree.
+        "authorized": None,
     }
+    if file.mechanism == File.TREE:
+        state = file.tree_state
+        summary["authorized"] = sorted(state.members)
+        # The tree's shape -- not a secret. A member holds `height` + 1 keys.
+        summary["tree_height"] = state.height
+    if file.mechanism == File.ABE:
+        # ABE has no recipient list. These are the users whose attribute NAMES
+        # currently satisfy the policy -- derived, and able to change without
+        # the file being touched.
+        summary["policy"] = file.abe_state.policy
+        summary["recipients"] = services.abe_readers(file)
     if file.mechanism == File.PRE:
         # PRE: access IS the set of stored kfrags -- one row per recipient.
-        # Revoking deletes one of these rows and changes nothing else.
-        summary["recipients"] = sorted(
-            file.pre_grants.values_list("recipient_username", flat=True))
-        summary["grants"] = len(summary["recipients"])
+        # With a T-of-N split a recipient counts only while at least T proxies
+        # still hold a fragment for them.
+        summary["recipients"] = services.pre_readers(file)
+        summary["grants"] = file.pre_grants.count()
+        summary["threshold"] = file.pre_state.threshold
+        summary["shares"] = file.pre_state.shares
     return summary
 
 
@@ -97,41 +134,46 @@ def _bad_request(exc: Exception):
     return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
 
+def _caller(request) -> str:
+    """The authenticated username. The ONLY source of identity in this API."""
+    return request.user.username
+
+
 # ===========================================================================
-# User registry
+# User registry and login -- the open endpoints
 # ===========================================================================
 
 
 @api_view(["GET", "POST"])
+@permission_classes([AllowAny])
 def users(request):
-    """GET lists usernames; POST registers one.
+    """GET lists usernames; POST registers one with its PUBLIC keys.
 
-    Registration is where users.User's real RSA-2048 keygen happens.  A user
-    must exist before they can be a recipient of a NAIVE upload, because the
-    naive mechanism wraps the DEK with their public key.  Tree uploads do not
-    need registration -- the tree grants access by node key, not by RSA key.
+    The keypairs are generated on the user's own device; this endpoint is told
+    the public halves only.  The server stores no private key.
     """
     if request.method == "GET":
         return Response(UserAccountSerializer(UserAccount.objects.all(), many=True).data)
 
     serializer = UserRegisterSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
+    data = serializer.validated_data
     try:
-        account = services.register_user(serializer.validated_data["username"])
+        account = services.register_user(
+            data["username"], data["public_key_pem"], data["umbral_public_key_b64"])
     except services.VaultError as exc:
         return _bad_request(exc)
     return Response(UserAccountSerializer(account).data, status=status.HTTP_201_CREATED)
 
 
 @api_view(["GET"])
+@permission_classes([AllowAny])
 def public_key(request, username):
     """GET /api/users/<username>/public-key/
 
-    The key directory.  An owner revoking someone has to re-wrap the new DEK
-    for everyone who keeps access, which needs their PUBLIC keys -- and public
-    keys are not secret, so this is open.  owner_client.py uses this to build
-    wrap-only User objects, so the owner's machine never touches anyone else's
-    private key.
+    The key directory.  To wrap a DEK or mint a kfrag for someone, an owner's
+    client needs their PUBLIC keys -- and public keys are not secret, so this
+    is open.
     """
     try:
         pem = services.public_key_pem(username)
@@ -140,16 +182,81 @@ def public_key(request, username):
     return Response({
         "username": username,
         "public_key_pem": pem,
-        # The PRE half of the directory: owner_client.share_pre() needs the
-        # recipient's Umbral PUBLIC key to mint a kfrag on the owner's machine.
         "umbral_public_key_b64": services.umbral_public_key_b64(username),
     })
 
 
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def public_keys(request):
+    """POST /api/users/public-keys/  {"usernames": [...]}
+
+    The key directory, for many users at once.  An owner wrapping a key for a
+    whole group needs every member's public key; this answers in one request
+    instead of one per member.  Public keys only, so it is open like the
+    single lookup.  (POST because a thousand names do not fit in a URL.)
+    """
+    serializer = PublicKeysSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    try:
+        keys = services.public_keys(serializer.validated_data["usernames"])
+    except services.VaultError as exc:
+        return _bad_request(exc)
+    return Response({"keys": keys})
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def auth_challenge(request):
+    """Login step 1: hand out a fresh nonce for the named user to sign."""
+    serializer = AuthChallengeSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    username = serializer.validated_data["username"]
+    try:
+        nonce = auth.issue_challenge(username)
+    except auth.AuthError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_401_UNAUTHORIZED)
+    return Response({"username": username, "nonce": nonce})
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+def auth_token(request):
+    """Login step 2: verify the signed nonce with the user's PUBLIC key.
+
+    The signature was made on the user's own device with their secret key.
+    This view never sees that key; it checks the signature against the public
+    key in the registry and, if it holds, issues a token.
+    """
+    serializer = AuthTokenSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    data = serializer.validated_data
+    try:
+        token = auth.redeem_challenge(data["username"], data["nonce"], data["signature_b64"])
+    except auth.AuthError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_401_UNAUTHORIZED)
+    return Response({"username": data["username"], "token": token})
+
+
 @api_view(["GET"])
 def files(request):
-    """Debug/inspection endpoint: everything the server knows, minus secrets."""
+    """Inspection endpoint: every file's metadata, minus secrets. Login required."""
     return Response([_file_summary(f) for f in File.objects.all()])
+
+
+@api_view(["GET"])
+def file_metadata(request, file_id):
+    """GET /api/files/<file_id>/ -- one file's metadata, minus secrets.
+
+    What a client asks before acting on a file it only knows by name: which
+    mechanism it uses (and, for PRE, how it is split).  Asking about one file
+    costs the same however many files the server holds.
+    """
+    file = File.objects.filter(file_id=file_id).first()
+    if file is None:
+        return Response({"detail": f"no such file '{file_id}'"},
+                        status=status.HTTP_404_NOT_FOUND)
+    return Response(_file_summary(file))
 
 
 # ===========================================================================
@@ -159,14 +266,7 @@ def files(request):
 
 @api_view(["POST"])
 def naive_upload(request):
-    """Store a file the owner's client ALREADY ENCRYPTED. Runs no crypto.
-
-    owner_client.upload_naive() ran naive_revocation.upload_and_share() on the
-    owner's machine.  This view receives the ciphertext and one wrapped DEK per
-    recipient; the blob goes to media/naive/<uuid>.bin and one WrappedKey row
-    is written per recipient.  There is no `file` field any more -- a plaintext
-    upload is rejected by the serializer.
-    """
+    """Store a file the caller's client ALREADY ENCRYPTED. The caller owns it."""
     serializer = NaiveUploadSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
     data = serializer.validated_data
@@ -175,8 +275,8 @@ def naive_upload(request):
         with transaction.atomic():
             file = services.naive_store_upload(
                 file_id=data["file_id"],
-                owner=data["owner"],
-                blob=data["blob_b64"],
+                owner=_caller(request),
+                blob=data["blob"],
                 wrapped_keys=data["wrapped_keys"],
             )
     except services.VaultError as exc:
@@ -187,12 +287,7 @@ def naive_upload(request):
 
 @api_view(["POST"])
 def naive_share(request):
-    """POST /api/naive/share/ -- add one recipient after upload. Runs no crypto.
-
-    The owner's client unwrapped the DEK with the owner's own key and wrapped
-    it for the new recipient's public key.  This stores that one wrapped key;
-    the file, the DEK and everyone else's keys are untouched.
-    """
+    """POST /api/naive/share/ -- add one recipient after upload. Owner only."""
     serializer = NaiveShareSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
     data = serializer.validated_data
@@ -204,7 +299,7 @@ def naive_share(request):
     try:
         with transaction.atomic():
             services.naive_store_share(
-                file, data["owner"], data["recipient"], data["wrapped_key_b64"])
+                file, _caller(request), data["recipient"], data["wrapped_key_b64"])
     except services.VaultError as exc:
         return _bad_request(exc)
 
@@ -215,28 +310,22 @@ def naive_share(request):
 
 @api_view(["GET"])
 def naive_file(request, file_id):
-    """GET /api/naive/file/<file_id>/?as_user=NAME  -- step 1 of a revocation.
+    """GET /api/naive/file/<file_id>/ -- the caller's own view of a file.
 
     Read-only.  Hands the caller the ciphertext blob and THEIR OWN wrapped key
     (plus, for the owner, the current recipient list).  No other user's key
-    material is ever included, and no plaintext exists anywhere in the
-    response -- the caller is the only party that can unwrap it.
+    material is ever included.
     """
     return _file_detail(request, file_id, File.NAIVE, services.naive_file_payload)
 
 
 @api_view(["POST"])
 def naive_commit_revoke(request):
-    """POST /api/naive/commit-revoke/  -- step 2 of a revocation.
+    """POST /api/naive/commit-revoke/ -- store a revocation computed locally.
 
-    The owner's client has already, on its own machine: unwrapped its DEK,
-    decrypted the file, generated a new DEK, re-encrypted, and re-wrapped that
-    new DEK for everyone who keeps access.  This view just stores the result.
-
-    It does NOT call naive_revoke().  It does not receive plaintext -- there is
-    no field for it.  It does not unwrap or decrypt anything.  It validates
-    that the submitted recipient set is exactly "who had access, minus the
-    revoked user" and writes the bytes down.
+    The owner's client has already unwrapped its DEK, decrypted the file,
+    generated a new DEK, re-encrypted, and re-wrapped for everyone who keeps
+    access.  This view validates the recipient set and writes the bytes down.
     """
     serializer = NaiveCommitRevokeSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
@@ -250,9 +339,9 @@ def naive_commit_revoke(request):
         with transaction.atomic():
             services.naive_commit_revoke(
                 file=file,
-                owner=data["owner"],
+                owner=_caller(request),
                 revoked=data["revoked"],
-                blob=data["blob_b64"],
+                blob=data["blob"],
                 wrapped_keys=data["wrapped_keys"],
             )
     except services.VaultError as exc:
@@ -263,24 +352,6 @@ def naive_commit_revoke(request):
     return Response(summary)
 
 
-@api_view(["POST"])
-def naive_demo_revoke_shortcut(request):
-    """POST /api/naive/demo-revoke-shortcut/
-
-    !!  NOT PART OF THE REAL DESIGN.  DO NOT USE IN CORRECTNESS TESTS.
-    !!
-    !!  This makes the SERVER decrypt the file (using a private key it should
-    !!  never have held), run naive_revoke() in its own memory, and re-encrypt.
-    !!  Plaintext therefore exists server-side for the duration of the call.
-    !!
-    !!  It is here purely so that a revocation can be demonstrated with one
-    !!  curl, without running owner_client.py.  The genuine path is
-    !!  GET /api/naive/file/<id>/ followed by POST /api/naive/commit-revoke/,
-    !!  where plaintext never leaves the owner's machine.
-    """
-    return _demo_revoke_shortcut(request, File.NAIVE, services.naive_revoke_user)
-
-
 # ===========================================================================
 # Mechanism 2: key tree
 # ===========================================================================
@@ -288,13 +359,7 @@ def naive_demo_revoke_shortcut(request):
 
 @api_view(["POST"])
 def tree_upload(request):
-    """Store a tree file the owner's client ALREADY ENCRYPTED. Runs no crypto.
-
-    owner_client.upload_tree() generated this file's node keys and ran
-    key_tree.upload_with_tree() on the owner's machine.  Members must be tree
-    members (alice/bob/carol/dave); each file carries its own branch keys so
-    that rotating a branch later only affects this file.
-    """
+    """Store a tree file, and its key tree, that the caller's client built."""
     serializer = TreeUploadSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
     data = serializer.validated_data
@@ -303,11 +368,15 @@ def tree_upload(request):
         with transaction.atomic():
             file = services.tree_store_upload(
                 file_id=data["file_id"],
-                owner=data["owner"],
-                blob=data["blob_b64"],
-                wrapped_for_branch=data["wrapped_for_branch"],
-                branch_keys=data["branch_keys"],
-                known_paths=data["known_paths"],
+                owner=_caller(request),
+                blob=data["blob"],
+                height=data["height"],
+                members=data["members"],
+                versions=data["versions"],
+                links=data["links"],
+                leaf_wraps=data["leaf_wraps"],
+                wrapped_dek=data["wrapped_dek_b64"],
+                manager_secret=data["manager_secret_b64"],
             )
     except services.VaultError as exc:
         return _bad_request(exc)
@@ -315,30 +384,54 @@ def tree_upload(request):
     return Response(_file_summary(file), status=status.HTTP_201_CREATED)
 
 
+@api_view(["POST"])
+def tree_share(request):
+    """POST /api/tree/share/ -- add one member after upload. Owner only.
+
+    The owner's client placed the newcomer at a free leaf and connected it to
+    the keys the tree already uses.  Nothing is rotated and the file is not
+    re-encrypted.
+    """
+    serializer = TreeShareSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    data = serializer.validated_data
+
+    file, error = _require_file(data["file_id"], File.TREE)
+    if error is not None:
+        return error
+
+    try:
+        with transaction.atomic():
+            services.tree_store_share(
+                file, _caller(request), data["recipient"],
+                height=data["height"], leaf=data["leaf"],
+                versions=data["versions"], links=data["links"],
+                leaf_wrap=data["leaf_wrap_b64"],
+                wrapped_dek=data.get("wrapped_dek_b64"),
+            )
+    except services.VaultError as exc:
+        return _bad_request(exc)
+
+    summary = _file_summary(file)
+    summary["shared_with"] = data["recipient"]
+    return Response(summary, status=status.HTTP_201_CREATED)
+
+
 @api_view(["GET"])
 def tree_file(request, file_id):
-    """GET /api/tree/file/<file_id>/?as_user=NAME  -- step 1 of a revocation.
+    """GET /api/tree/file/<file_id>/ -- the caller's own view of a tree file.
 
-    Read-only.  Every member gets the blob and the DEK wrapped under their own
-    branch.  The OWNER additionally gets the branch keys and the tree topology,
-    because in a key-tree scheme the owner is the group manager and rotating a
-    branch requires re-wrapping under every branch key.  Per-user leaf keys are
-    never handed out.  No plaintext is in the response.
+    Read-only.  A member gets the blob and the ciphertexts on their own path
+    through the key tree.  The owner additionally gets the wrapped tree secret
+    and the tree's shape, because in a key-tree scheme the owner is the group
+    manager.  Nothing in either response is a usable key.
     """
     return _file_detail(request, file_id, File.TREE, services.tree_file_payload)
 
 
 @api_view(["POST"])
 def tree_commit_revoke(request):
-    """POST /api/tree/commit-revoke/  -- step 2 of a revocation.
-
-    key_tree.revoke_bob() already ran on the OWNER'S machine: it rotated the
-    branch key, re-encrypted the file under a new DEK, re-wrapped that DEK per
-    branch and dropped the revoked user's path.  This view stores that result.
-
-    It does NOT call revoke_bob().  It receives no plaintext.  It touches no
-    key material beyond persisting the bytes it was handed.
-    """
+    """POST /api/tree/commit-revoke/ -- store a tree revocation computed locally."""
     serializer = TreeCommitRevokeSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
     data = serializer.validated_data
@@ -351,12 +444,13 @@ def tree_commit_revoke(request):
         with transaction.atomic():
             services.tree_commit_revoke(
                 file=file,
-                owner=data["owner"],
+                owner=_caller(request),
                 revoked=data["revoked"],
-                blob=data["blob_b64"],
-                wrapped_for_branch=data["wrapped_for_branch"],
-                branch_keys=data["branch_keys"],
-                known_paths=data["known_paths"],
+                blob=data["blob"],
+                versions=data["versions"],
+                links=data["links"],
+                drop=data["drop"],
+                wrapped_dek=data["wrapped_dek_b64"],
             )
     except services.VaultError as exc:
         return _bad_request(exc)
@@ -366,17 +460,6 @@ def tree_commit_revoke(request):
     return Response(summary)
 
 
-@api_view(["POST"])
-def tree_demo_revoke_shortcut(request):
-    """POST /api/tree/demo-revoke-shortcut/
-
-    !!  NOT PART OF THE REAL DESIGN.  DO NOT USE IN CORRECTNESS TESTS.
-    !!  Server-side decrypt + revoke_bob() + re-encrypt, exactly as described
-    !!  on naive_demo_revoke_shortcut.  Use owner_client.py instead.
-    """
-    return _demo_revoke_shortcut(request, File.TREE, services.tree_revoke_user)
-
-
 # ===========================================================================
 # Mechanism 3: proxy re-encryption
 # ===========================================================================
@@ -384,15 +467,7 @@ def tree_demo_revoke_shortcut(request):
 
 @api_view(["POST"])
 def pre_upload(request):
-    """Store a PRE file the owner's client ALREADY ENCRYPTED. Runs no crypto.
-
-    The file encryption is identical to the other mechanisms (file_crypto),
-    and it happened on the owner's machine.  The difference is the DEK: instead
-    of N RSA-wrapped copies (naive) or one per branch (tree), there is a single
-    capsule that never has to be rewritten -- not when someone is added, and
-    not when someone is revoked.  The server stores that capsule; it cannot
-    open it.
-    """
+    """Store a PRE file the caller's client ALREADY ENCRYPTED and sealed."""
     serializer = PREUploadSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
     data = serializer.validated_data
@@ -401,11 +476,13 @@ def pre_upload(request):
         with transaction.atomic():
             file = services.pre_store_upload(
                 file_id=data["file_id"],
-                owner=data["owner"],
-                blob=data["blob_b64"],
+                owner=_caller(request),
+                blob=data["blob"],
                 capsule=data["capsule_b64"],
                 dek_ciphertext=data["dek_ciphertext_b64"],
                 owner_public_key=data["owner_public_key_b64"],
+                threshold=data["threshold"],
+                shares=data["shares"],
             )
     except services.VaultError as exc:
         return _bad_request(exc)
@@ -417,18 +494,17 @@ def pre_upload(request):
 def pre_share(request):
     """Grant one recipient access by storing a kfrag the owner's client minted.
 
-    Sharing is purely additive: it writes one row and touches nothing else --
-    not the file, not the DEK, not the capsule, not anyone else's grant.
-
-    The kfrag is generated on the OWNER'S machine (owner_client.share_pre),
-    because minting one needs the owner's Umbral SECRET key.  This view loads
-    no secret key at all: it verifies the kfrag's signature against public
-    keys and stores it.
+    Sharing is purely additive: it writes one row and touches nothing else.
+    The kfrag's signature is verified against public keys before it is stored.
     """
     serializer = PREShareSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
     data = serializer.validated_data
 
+    return _store_kfrag(request, data, proxy_id=0)
+
+
+def _store_kfrag(request, data, proxy_id):
     file, error = _require_file(data["file_id"], File.PRE)
     if error is not None:
         return error
@@ -436,12 +512,13 @@ def pre_share(request):
     try:
         with transaction.atomic():
             services.pre_store_grant(
-                file, data["owner"], data["recipient"], data["kfrag_b64"])
+                file, _caller(request), data["recipient"], data["kfrag_b64"], proxy_id)
     except services.VaultError as exc:
         return _bad_request(exc)
 
     summary = _file_summary(file)
     summary["shared_with"] = data["recipient"]
+    summary["proxy"] = proxy_id
     return Response(summary, status=status.HTTP_201_CREATED)
 
 
@@ -451,113 +528,197 @@ def pre_revoke(request):
 
     !!  THIS VIEW PERFORMS NO CRYPTOGRAPHIC OPERATIONS.  !!
 
-    It does not re-encrypt the file, does not mint a new DEK, does not re-wrap
-    anything for anybody, and does not call into pre_sharing, umbral_pre or
-    file_crypto at all.  The blob on disk, the capsule, the encrypted DEK and
-    every other recipient's kfrag are left byte-for-byte identical.
-
+    It does not re-encrypt the file, does not mint a new DEK and does not
+    re-wrap anything for anybody.  The blob on disk, the capsule, the encrypted
+    DEK and every other recipient's kfrag are left byte-for-byte identical.
     That is the entire efficiency claim of proxy re-encryption -- O(1) in group
-    size, versus O(users) for naive and O(branches) for the tree.  It is
-    enforced by a test that patches every crypto entry point to raise and then
-    calls this endpoint.
-
-    Note there is no demo-revoke-shortcut for PRE: the shortcut existed because
-    naive/tree revocation needed plaintext server-side. PRE never does.
+    size -- and it is enforced by a test that patches every crypto entry point
+    to raise and then calls this endpoint.
     """
     serializer = PRERevokeSerializer(data=request.data)
     serializer.is_valid(raise_exception=True)
     data = serializer.validated_data
 
+    return _delete_kfrag(request, data, proxy_id=0)
+
+
+def _delete_kfrag(request, data, proxy_id):
     file, error = _require_file(data["file_id"], File.PRE)
     if error is not None:
         return error
-    if data["owner"] != file.owner_username:
-        return Response({"detail": f"only the owner ('{file.owner_username}') may revoke"},
-                        status=status.HTTP_400_BAD_REQUEST)
 
     try:
         with transaction.atomic():
-            services.pre_revoke(file, data["revoke"])
+            services.pre_revoke(file, _caller(request), data["revoke"], proxy_id)
     except services.VaultError as exc:
         return _bad_request(exc)
 
     summary = _file_summary(file)
     summary["revoked"] = data["revoke"]
+    summary["proxy"] = proxy_id
     summary["crypto_operations"] = 0
     return Response(summary)
 
 
+# --- T-of-N: the same three operations, addressed to ONE proxy --------------
+#
+# A threshold file's delegation is split across several proxies.  Each of the
+# endpoints below speaks for a single proxy and touches only that proxy's
+# fragments.  (All the proxies run in this one process here; see the note on
+# PRE_PROXY_COUNT in settings.py.)
+
+
+@api_view(["POST"])
+def pre_proxy_kfrag(request, proxy_id):
+    """POST /api/pre/proxy/<n>/kfrag/ -- hand proxy n its fragment for a recipient."""
+    serializer = PREShareSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    return _store_kfrag(request, serializer.validated_data, proxy_id)
+
+
+@api_view(["POST"])
+def pre_proxy_revoke(request, proxy_id):
+    """POST /api/pre/proxy/<n>/revoke/ -- ask proxy n to delete its fragment. No crypto."""
+    serializer = PRERevokeSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    return _delete_kfrag(request, serializer.validated_data, proxy_id)
+
+
+@api_view(["GET"])
+def pre_proxy_cfrag(request, proxy_id, file_id):
+    """GET /api/pre/proxy/<n>/cfrag/<file_id>/ -- proxy n's cfrag for the caller.
+
+    One proxy's re-encryption.  The caller needs cfrags from `threshold`
+    different proxies before they can recover the DEK.
+    """
+    file, error = _require_file(file_id, File.PRE)
+    if error is not None:
+        return error
+    try:
+        payload = services.pre_proxy_cfrag(file, _caller(request), proxy_id)
+    except services.VaultError as exc:
+        return _bad_request(exc)
+    if payload is None:
+        return Response(
+            {"detail": f"proxy {proxy_id} holds no kfrag for '{_caller(request)}' on '{file_id}'"},
+            status=status.HTTP_403_FORBIDDEN)
+    return Response(payload)
+
+
 @api_view(["GET"])
 def pre_file(request, file_id):
-    """GET /api/pre/file/<file_id>/?as_user=NAME -- read-only. THE PROXY STEP.
+    """GET /api/pre/file/<file_id>/ -- read-only. THE PROXY STEP.
 
-    If the caller still holds a kfrag, the server transforms the capsule into a
-    cfrag for them (pre_sharing.server_reencrypt) and returns it with the
-    ciphertext.  The server cannot decrypt any of it: making the cfrag needs no
-    private key, and using the cfrag needs the recipient's, which never leaves
-    their machine.
-
-    If their kfrag was deleted by a revocation there is nothing to transform,
-    and we answer 403.  That 403 is the revocation taking effect -- no key was
-    rotated and no file was re-encrypted to produce it.
+    If the caller holds a kfrag, the server transforms the file's capsule into
+    a cfrag aimed at them -- using only the capsule, the kfrag and public keys.
+    It cannot decrypt anything, before or after.
     """
     return _file_detail(request, file_id, File.PRE, services.pre_file_payload)
 
 
-@api_view(["GET"])
-def pre_demo_download_shortcut(request, file_id):
-    """GET /api/pre/demo-download-shortcut/<file_id>/?as_user=NAME
-
-    !!  NOT PART OF THE REAL DESIGN.  DO NOT USE IN CORRECTNESS TESTS.
-    !!  Finishes the recipient's half of the PRE protocol server-side, using an
-    !!  Umbral secret key the server should not hold, and returns the PLAINTEXT
-    !!  over HTTP.  Use pre_recipient_client.py instead.
-    """
-    return _demo_download_shortcut(request, file_id, File.PRE)
-
-
 # ===========================================================================
-# Shared download / access check
+# Mechanism 4: attribute-based encryption
 # ===========================================================================
 
 
-@api_view(["GET"])
-def naive_demo_download_shortcut(request, file_id):
-    """GET /api/naive/demo-download-shortcut/<file_id>/?as_user=NAME
+@api_view(["POST"])
+def abe_authority(request):
+    """POST /api/abe/authority/ -- become an ABE authority for your own files.
 
-    !!  NOT PART OF THE REAL DESIGN.  DO NOT USE IN CORRECTNESS TESTS.
-    !!
-    !!  This makes the SERVER decrypt the file (using a private key it should
-    !!  never have held) and return the PLAINTEXT over HTTP.  Plaintext both
-    !!  exists server-side and crosses the network on this path.
-    !!
-    !!  It is here purely so the access check can be demonstrated with one
-    !!  curl.  The genuine path is recipient_client.py: fetch ciphertext plus
-    !!  your own wrapped key from GET /api/naive/file/<id>/, then unwrap and
-    !!  decrypt locally -- nothing decrypted ever touches the network.
+    Stores the caller's ABE PUBLIC parameters.  The master key was generated
+    on, and stays on, the caller's device.
     """
-    return _demo_download_shortcut(request, file_id, File.NAIVE)
+    serializer = ABEAuthoritySerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    try:
+        with transaction.atomic():
+            services.abe_create_authority(
+                _caller(request), serializer.validated_data["public_params_b64"])
+    except services.VaultError as exc:
+        return _bad_request(exc)
+    return Response(services.abe_authority_payload(_caller(request), _caller(request)),
+                    status=status.HTTP_201_CREATED)
 
 
 @api_view(["GET"])
-def tree_demo_download_shortcut(request, file_id):
-    """GET /api/tree/demo-download-shortcut/<file_id>/?as_user=NAME
+def abe_authority_detail(request, owner):
+    """GET /api/abe/authority/<owner>/ -- public parameters and attribute table."""
+    try:
+        return Response(services.abe_authority_payload(owner, _caller(request)))
+    except services.VaultError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_404_NOT_FOUND)
 
-    !!  NOT PART OF THE REAL DESIGN.  DO NOT USE IN CORRECTNESS TESTS.
-    !!  Server-side decryption with the plaintext returned over the wire,
-    !!  exactly as described on naive_demo_download_shortcut.  Use
-    !!  recipient_client.py instead.
+
+@api_view(["POST"])
+def abe_grant(request):
+    """POST /api/abe/grant/ -- give a user attributes in the caller's domain.
+
+    The caller issued the user's key with their master key, locally, and sealed
+    it under the user's RSA public key.  This stores the sealed key.
     """
-    return _demo_download_shortcut(request, file_id, File.TREE)
+    serializer = ABEGrantSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    data = serializer.validated_data
+    try:
+        with transaction.atomic():
+            grant = services.abe_store_grant(
+                _caller(request), data["recipient"], data["attributes"],
+                data["new_attributes"], data["key_wrap_b64"])
+    except services.VaultError as exc:
+        return _bad_request(exc)
+    return Response({"owner": _caller(request), "recipient": grant.recipient_username,
+                     "attributes": grant.attributes}, status=status.HTTP_201_CREATED)
+
+
+@api_view(["POST"])
+def abe_upload(request):
+    """Store an ABE file: ciphertext plus a DEK sealed under a policy."""
+    serializer = ABEUploadSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    data = serializer.validated_data
+    try:
+        with transaction.atomic():
+            file = services.abe_store_upload(
+                file_id=data["file_id"], owner=_caller(request), blob=data["blob"],
+                policy=data["policy"], sealed_dek=data["sealed_dek_b64"])
+    except services.VaultError as exc:
+        return _bad_request(exc)
+    return Response(_file_summary(file), status=status.HTTP_201_CREATED)
+
+
+@api_view(["GET"])
+def abe_file(request, file_id):
+    """GET /api/abe/file/<file_id>/ -- the caller's own view of an ABE file."""
+    return _file_detail(request, file_id, File.ABE, services.abe_file_payload)
+
+
+@api_view(["POST"])
+def abe_commit_revoke(request):
+    """POST /api/abe/commit-revoke/ -- take one attribute away from one user.
+
+    The caller's client bumped the attribute's version, reissued every other
+    holder's key and re-encrypted every file that uses the attribute.  This
+    view checks nobody and nothing was left behind, and stores the result.
+    """
+    serializer = ABECommitRevokeSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    data = serializer.validated_data
+    try:
+        with transaction.atomic():
+            result = services.abe_commit_revoke(
+                owner=_caller(request), recipient=data["recipient"],
+                attribute=data["attribute"], grants=data["grants"],
+                files={file_id: {"blob": update["blob"], "sealed_dek": update["sealed_dek_b64"]}
+                       for file_id, update in data["files"].items()})
+    except services.VaultError as exc:
+        return _bad_request(exc)
+    result["revoked"] = data["recipient"]
+    return Response(result)
 
 
 # ===========================================================================
-# Small helpers shared by the views
+# Shared helpers
 # ===========================================================================
-
-
-def _get_file_or_none(file_id: str) -> File | None:
-    return File.objects.filter(file_id=file_id).first()
 
 
 def _require_file(file_id: str, mechanism: str):
@@ -566,7 +727,7 @@ def _require_file(file_id: str, mechanism: str):
     Returns (file, None) on success or (None, error_response) on failure, so
     callers can `if error is not None: return error`.
     """
-    file = _get_file_or_none(file_id)
+    file = File.objects.filter(file_id=file_id).first()
     if file is None:
         return None, Response({"detail": f"no such file '{file_id}'"},
                               status=status.HTTP_404_NOT_FOUND)
@@ -580,109 +741,141 @@ def _require_file(file_id: str, mechanism: str):
 
 
 def _file_detail(request, file_id, mechanism, payload_builder):
-    """Shared body of the two read-only .../file/<id>/ endpoints.
+    """Shared body of the read-only .../file/<id>/ endpoints.
 
-    Access is decided the same way as a download: if the caller holds no key
-    for this file the payload builder returns None and we answer 403.
+    The payload is built for the AUTHENTICATED caller and nobody else.  If the
+    caller holds no key for this file the builder returns None and we answer
+    403.
     """
-    as_user = request.query_params.get("as_user")
-    if not as_user:
-        return Response({"detail": "missing required query parameter 'as_user'"},
-                        status=status.HTTP_400_BAD_REQUEST)
-
     file, error = _require_file(file_id, mechanism)
     if error is not None:
         return error
 
-    payload = payload_builder(file, as_user)
+    caller = _caller(request)
+    payload = payload_builder(file, caller)
     if payload is None:
-        return Response({"detail": f"'{as_user}' holds no key for '{file_id}'"},
+        return Response({"detail": f"'{caller}' holds no key for '{file_id}'"},
                         status=status.HTTP_403_FORBIDDEN)
     return Response(payload)
 
 
-def _demo_revoke_shortcut(request, mechanism, revoke_fn):
-    """Shared body of the two demo-revoke-shortcut endpoints.
+# ===========================================================================
+# Large ciphertexts -- upload sessions and streamed download
+# ===========================================================================
+#
+# These endpoints move CIPHERTEXT only.  They exist because a large file cannot
+# travel as base64 inside JSON; what they carry is exactly what `blob_b64`
+# carries for a small file, and the server can open neither.
 
-    !!  This is the ONLY place in the codebase where the server obtains
-    !!  plaintext during a revocation, and it is deliberately quarantined here
-    !!  behind an endpoint whose name says what it is.  See services.recover_
-    !!  plaintext for the full warning.
+
+class RawBodyParser(BaseParser):
+    """Accept any body WITHOUT reading it, so a part can be streamed to storage."""
+
+    media_type = "*/*"
+
+    def parse(self, stream, media_type=None, parser_context=None):
+        return {}
+
+
+def _blob_error(exc: blobs.BlobError):
+    return Response({"detail": str(exc), **exc.extra}, status=exc.status)
+
+
+def _upload_summary(upload) -> dict:
+    return {
+        "upload_id": upload.upload_id,
+        "parts": upload.parts,
+        "size": upload.size,
+        "completed": upload.completed,
+        **blobs.limits(),
+    }
+
+
+@api_view(["POST"])
+def blob_start(request):
+    """POST /api/blobs/ -- open an upload session owned by the caller."""
+    try:
+        upload = blobs.start_upload(_caller(request))
+    except blobs.BlobError as exc:
+        return _blob_error(exc)
+    return Response(_upload_summary(upload), status=status.HTTP_201_CREATED)
+
+
+@api_view(["PUT"])
+@parser_classes([RawBodyParser])
+def blob_part(request, upload_id, number):
+    """PUT /api/blobs/<id>/parts/<n>/ -- one part of a ciphertext, raw bytes.
+
+    The body is streamed straight into storage; it is never parsed and never
+    held in memory whole.  It is hashed on the way and must match the SHA-256
+    the client sent in X-Content-SHA256, or the part is refused.
     """
-    serializer = DemoRevokeShortcutSerializer(data=request.data)
-    serializer.is_valid(raise_exception=True)
-    data = serializer.validated_data
-
-    file, error = _require_file(data["file_id"], mechanism)
-    if error is not None:
-        return error
-
+    declared = request.META.get("CONTENT_LENGTH")
     try:
         with transaction.atomic():
-            plaintext = services.recover_plaintext(file)
-            elapsed = revoke_fn(file, data["revoke"], plaintext)
-    except services.VaultError as exc:
-        return _bad_request(exc)
-
-    summary = _file_summary(file)
-    summary["revoked"] = data["revoke"]
-    summary["elapsed_ms"] = round(elapsed * 1000, 3)
-    summary["warning"] = (
-        "performed server-side with plaintext in server memory -- demo only, "
-        "not the system's real revocation path (see owner_client.py)"
-    )
-    return Response(summary)
+            upload = blobs.store_part(
+                upload_id, _caller(request), number, request.stream,
+                request.META.get("HTTP_X_CONTENT_SHA256", ""),
+                int(declared) if str(declared or "").isdigit() else None)
+    except blobs.BlobError as exc:
+        return _blob_error(exc)
+    return Response(_upload_summary(upload))
 
 
-def _demo_download_shortcut(request, file_id, mechanism):
-    """Shared body of the two demo-download-shortcut endpoints.
+@api_view(["POST"])
+def blob_complete(request, upload_id):
+    """POST /api/blobs/<id>/complete/ -- confirm every part arrived. Reads nothing back."""
+    serializer = BlobCompleteSerializer(data=request.data)
+    serializer.is_valid(raise_exception=True)
+    data = serializer.validated_data
+    try:
+        with transaction.atomic():
+            upload = blobs.complete_upload(
+                upload_id, _caller(request), data["parts"], data["size"], data["sha256"])
+    except blobs.BlobError as exc:
+        return _blob_error(exc)
+    return Response(_upload_summary(upload))
 
-    !!  Together with _demo_revoke_shortcut, this is one of only two places
-    !!  where the server handles plaintext.  Both are quarantined behind
-    !!  endpoints whose names say what they are.
 
-    The access decision itself is honest: we do not consult an ACL, we hand the
-    request to the mechanism's own try_decrypt function and let the
-    cryptography decide.  What makes this a shortcut is only WHERE that
-    decryption runs -- here, instead of on the recipient's machine.
+@api_view(["DELETE"])
+def blob_abort(request, upload_id):
+    """DELETE /api/blobs/<id>/ -- abandon a session and delete its parts."""
+    try:
+        with transaction.atomic():
+            blobs.abort_upload(upload_id, _caller(request))
+    except blobs.BlobError as exc:
+        return _blob_error(exc)
+    return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+_PAYLOAD_BUILDERS = {
+    File.NAIVE: services.naive_file_payload,
+    File.TREE: services.tree_file_payload,
+    File.PRE: services.pre_file_payload,
+    File.ABE: services.abe_file_payload,
+}
+
+
+@api_view(["GET"])
+def blob_download(request, file_id):
+    """GET /api/blobs/file/<file_id>/ -- stream a file's CIPHERTEXT.
+
+    Who may fetch it is decided by the SAME rule as the mechanism's own
+    /file/ endpoint: if that endpoint would refuse this caller, so does this
+    one.  What is streamed is ciphertext; without a key from the mechanism it
+    is noise.
     """
-    as_user = request.query_params.get("as_user")
-    if not as_user:
-        return Response({"detail": "missing required query parameter 'as_user'"},
-                        status=status.HTTP_400_BAD_REQUEST)
-
-    file, error = _require_file(file_id, mechanism)
-    if error is not None:
-        return error
-
-    try:
-        plaintext = services.decrypt_for(file, as_user)
-    except services.VaultError as exc:
-        return _bad_request(exc)
-
-    if plaintext is None:
-        # Denied. Note the wording: the server is not refusing to serve the
-        # bytes, it genuinely cannot produce them for this user.
+    file = File.objects.filter(file_id=file_id).first()
+    if file is None:
+        return Response({"detail": f"no such file '{file_id}'"},
+                        status=status.HTTP_404_NOT_FOUND)
+    if _PAYLOAD_BUILDERS[file.mechanism](file, _caller(request)) is None:
         return Response(
-            {"detail": f"'{as_user}' cannot decrypt '{file_id}' -- no valid key",
-             "mechanism": file.mechanism},
-            status=status.HTTP_403_FORBIDDEN,
-        )
+            {"detail": f"'{_caller(request)}' has no access to '{file_id}'"},
+            status=status.HTTP_403_FORBIDDEN)
 
-    try:
-        as_text = plaintext.decode()
-    except UnicodeDecodeError:
-        as_text = None
-
-    return Response({
-        "file_id": file.file_id,
-        "as_user": as_user,
-        "mechanism": file.mechanism,
-        # The plaintext, decrypted by the server. This field is the problem.
-        "content_utf8": as_text,
-        "content_b64": base64.b64encode(plaintext).decode(),
-        "warning": (
-            "decrypted server-side and returned over the network -- demo only, "
-            "not the system's real download path (see recipient_client.py)"
-        ),
-    })
+    blobs.digest_of(file)        # makes sure blob_size is known
+    response = StreamingHttpResponse(
+        blobs.iterate_file(file), content_type="application/octet-stream")
+    response["Content-Length"] = str(file.blob_size)
+    return response

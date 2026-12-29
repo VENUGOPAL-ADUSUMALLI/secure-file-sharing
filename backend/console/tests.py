@@ -7,30 +7,36 @@ already covered by vault/tests/ and test_pre_sharing.py and is not re-tested
 here.
 
 The load-bearing test in this file is
-test_every_page_that_decrypts_shows_exactly_one_banner: it walks every page in
+test_every_page_that_shows_plaintext_carries_the_banner: it walks every page in
 the console and asserts that any page capable of producing plaintext discloses
-it with one of the two banners, and that pages showing no banner produce no
-plaintext.
+that it is simulating a user's device, and that pages showing no banner produce
+no plaintext.
+
+The console acts as users through the real client scripts, so each test gets
+its own keystore directory -- the "devices" whose keys the console holds.
 """
 
 import shutil
 import tempfile
+from unittest import mock
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
 from django.urls import reverse
 
-from console.views import BANNER_DEMO_MODE, BANNER_DEMO_SHORTCUT
+import client_keystore
+from console.transport import InProcessTransport
 from vault import services
-from vault.models import File, PREGrant, WrappedKey
+from vault.models import File, PREGrant, UserAccount, WrappedKey
+from vault.tests.base import register_identity, temporary_keystore
 
 CONTENT = b"Quarterly financial report - confidential."
 
 # The exact banner copy, asserted verbatim so it cannot be quietly softened.
 DEMO_MODE_TEXT = "simulates"
 DEMO_MODE_TAG = "Demonstration mode"
+# The red "server decrypts" banner no longer exists; asserted absent everywhere.
 SHORTCUT_TAG = "Demo shortcut"
-SHORTCUT_TEXT = "the server decrypts this file directly"
 
 
 class ConsoleTestCase(TestCase):
@@ -43,11 +49,11 @@ class ConsoleTestCase(TestCase):
         override.enable()
         self.addCleanup(override.disable)
 
-        services.clear_user_cache()
-        self.addCleanup(services.clear_user_cache)
+        with temporary_keystore(self) as directory:
+            self.keystore = directory
 
         for username in ["alice", "bob", "carol", "dave"]:
-            self.client.post("/api/users/", {"username": username}, format="json")
+            register_identity(username, InProcessTransport())
 
         self.upload("naive", "naive.txt", "alice", "alice,bob,carol")
         self.upload("tree", "tree.txt", "alice", "alice,bob,carol,dave")
@@ -56,8 +62,6 @@ class ConsoleTestCase(TestCase):
     def upload(self, mechanism, file_id, owner, recipients):
         """Upload through the real client code, exactly as the console does."""
         import owner_client
-
-        from console.transport import InProcessTransport
 
         return owner_client.upload(
             mechanism, file_id, owner, CONTENT, recipients.split(","),
@@ -87,8 +91,6 @@ class TransportTests(ConsoleTestCase):
         """
         from django.test import RequestFactory
 
-        from console.transport import InProcessTransport
-
         # The test runner pins ALLOWED_HOSTS to ["testserver"], so allow the
         # host we are simulating a real deployment with.
         with override_settings(ALLOWED_HOSTS=["127.0.0.1", "testserver"]):
@@ -101,29 +103,40 @@ class TransportTests(ConsoleTestCase):
         """A bad Host header must not turn a page into a 500."""
         from django.test import RequestFactory
 
-        from console.transport import InProcessTransport
-
         with override_settings(ALLOWED_HOSTS=["testserver"]):
             request = RequestFactory().get("/", HTTP_HOST="evil.example.com")
             transport = InProcessTransport(request)   # must not raise
 
-        self.assertEqual(transport.get("/api/files/")[0], 200)
+        self.assertEqual(transport.get("/api/users/")[0], 200)
 
     def test_transport_without_a_request_still_works(self):
-        from console.transport import InProcessTransport
-
-        status, body = InProcessTransport().get("/api/files/")
+        status, body = InProcessTransport().get("/api/users/")
         self.assertEqual(status, 200)
 
     def test_transport_records_what_crossed_the_wire(self):
         from django.test import RequestFactory
 
-        from console.transport import InProcessTransport
-
         transport = InProcessTransport(RequestFactory().get("/"))
-        transport.get("/api/files/")
+        transport.get("/api/users/")
 
-        self.assertEqual(transport.exchanges, [("GET", "/api/files/", 200)])
+        self.assertEqual(transport.exchanges, [("GET", "/api/users/", 200)])
+
+    def test_transport_has_no_way_around_the_apis_login(self):
+        """Running in the server's process earns the console no privileges."""
+        transport = InProcessTransport()
+
+        self.assertEqual(transport.get("/api/files/")[0], 401)
+
+        transport.act_as("alice")   # signs a challenge with alice's stored key
+        self.assertEqual(transport.get("/api/files/")[0], 200)
+
+    def test_transport_cannot_act_as_a_user_whose_key_is_not_here(self):
+        import owner_client
+
+        client_keystore.delete("bob")
+
+        with self.assertRaises(owner_client.ClientAuthError):
+            InProcessTransport().act_as("bob")
 
 
 class DashboardTests(ConsoleTestCase):
@@ -271,7 +284,8 @@ class FileDetailTests(ConsoleTestCase):
         self.assertContains(response, "What that revocation actually did")
         self.assertContains(response, "re-encrypted")
 
-    def test_tree_revoke_shows_which_branch_rotated_and_which_did_not(self):
+    def test_tree_revoke_shows_which_keys_rotated_and_which_did_not(self):
+        """Tree of alice, bob, carol, dave: bob sits at leaf 1, under node 1:0."""
         response = self.client.post(reverse("console:file-detail", args=["tree.txt"]),
                                     {"action": "revoke", "username": "bob"})
 
@@ -279,8 +293,27 @@ class FileDetailTests(ConsoleTestCase):
         body = response.content.decode()
         self.assertIn("rotated", body)
         self.assertIn("untouched", body)
-        self.assertIn("n1", body)
-        self.assertIn("n2", body)
+        self.assertIn("2:0", body)      # the root: replaced
+        self.assertIn("1:1", body)      # carol and dave's parent: left alone
+        self.assertIn("2 keys replaced", body)
+
+    def test_any_tree_member_can_be_revoked(self):
+        """Not just bob -- the old prototype could revoke nobody else."""
+        response = self.client.post(reverse("console:file-detail", args=["tree.txt"]),
+                                    {"action": "revoke", "username": "dave"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "What that revocation actually did")
+        read = self.client.post(reverse("console:view-as"),
+                                {"file_id": "tree.txt", "as_user": "dave"})
+        self.assertContains(read, "Access Denied")
+
+    def test_tree_detail_shows_the_key_tree_without_any_key(self):
+        response = self.client.get(reverse("console:file-detail", args=["tree.txt"]))
+
+        self.assertContains(response, "Key tree")
+        self.assertContains(response, "root (wraps the DEK)")
+        self.assertContains(response, "leaf of carol")
 
     def test_pre_revoke_shows_the_ciphertext_did_not_change(self):
         response = self.client.post(reverse("console:file-detail", args=["pre.txt"]),
@@ -316,12 +349,18 @@ class FileDetailTests(ConsoleTestCase):
                                 {"file_id": "naive.txt", "as_user": "dave"})
         self.assertContains(read, "Decrypted successfully")
 
-    def test_share_on_a_tree_file_explains_why_it_cannot(self):
+    def test_tree_share_adds_a_member_without_re_encrypting(self):
+        register_identity("erin", InProcessTransport())
+
         response = self.client.post(reverse("console:file-detail", args=["tree.txt"]),
-                                    {"action": "share", "username": "dave"})
+                                    {"action": "share", "username": "erin"})
 
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "fixed at upload time")
+        self.assertContains(response, "What that share actually did")
+        self.assertContains(response, "untouched")
+        read = self.client.post(reverse("console:view-as"),
+                                {"file_id": "tree.txt", "as_user": "erin"})
+        self.assertContains(read, "Decrypted successfully")
 
     def test_a_refused_share_is_reported_not_swallowed(self):
         response = self.client.post(reverse("console:file-detail", args=["naive.txt"]),
@@ -375,32 +414,178 @@ class ViewAsTests(ConsoleTestCase):
         self.assertContains(response, "Decrypted successfully")
 
 
-class ViewAsShortcutTests(ConsoleTestCase):
+class NoServerSideDecryptTests(ConsoleTestCase):
+    """The page where the SERVER decrypted a file is gone, and cannot come back."""
 
-    def test_renders_with_the_shortcut_banner_not_the_demonstration_one(self):
-        response = self.client.get(reverse("console:view-as-shortcut"))
+    def test_the_shortcut_page_no_longer_exists(self):
+        response = self.client.get("/view-as/shortcut/")
 
-        self.assertEqual(response.status_code, 200)
-        self.assertTemplateUsed(response, "console/view_as_shortcut.html")
-        self.assertBanner(response, SHORTCUT_TAG, DEMO_MODE_TAG)
-        self.assertContains(response, SHORTCUT_TEXT)
+        self.assertEqual(response.status_code, 404)
 
-    def test_server_side_read_returns_content_under_the_red_banner(self):
-        response = self.client.post(reverse("console:view-as-shortcut"),
+    def test_view_as_is_denied_when_the_readers_key_is_not_on_this_machine(self):
+        """carol has access, but without her key nothing here can read the file --
+        the vault certainly cannot."""
+        client_keystore.delete("carol")
+
+        response = self.client.post(reverse("console:view-as"),
                                     {"file_id": "naive.txt", "as_user": "carol"})
 
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "Server returned plaintext")
-        self.assertBanner(response, SHORTCUT_TAG, DEMO_MODE_TAG)
-
-    def test_revoked_user_is_denied_here_too(self):
-        self.client.post(reverse("console:file-detail", args=["naive.txt"]),
-                         {"action": "revoke", "username": "bob"})
-
-        response = self.client.post(reverse("console:view-as-shortcut"),
-                                    {"file_id": "naive.txt", "as_user": "bob"})
-
         self.assertContains(response, "Access Denied")
+        self.assertNotContains(response, "confidential")
+
+
+class UsersPageTests(ConsoleTestCase):
+
+    def test_renders_with_the_demonstration_banner(self):
+        response = self.client.get(reverse("console:users"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, "console/users.html")
+        self.assertBanner(response, DEMO_MODE_TAG, SHORTCUT_TAG)
+        self.assertContains(response, "public keys only")
+
+    def test_registering_creates_an_account_and_a_local_key(self):
+        response = self.client.post(reverse("console:users"), {"username": "erin"})
+
+        self.assertEqual(response.status_code, 302)
+        account = UserAccount.objects.get(username="erin")
+        self.assertIn("BEGIN PUBLIC KEY", account.public_key_pem)
+        self.assertTrue(client_keystore.exists("erin"))
+
+    def test_a_newly_registered_user_can_be_uploaded_as(self):
+        self.client.post(reverse("console:users"), {"username": "erin"})
+
+        response = self.client.post(reverse("console:upload"), {
+            "mechanism": "naive", "file": SimpleUploadedFile("erin.txt", CONTENT),
+            "file_id": "erin.txt", "owner": "erin", "recipients": "bob",
+        })
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(File.objects.get(file_id="erin.txt").owner_username, "erin")
+
+    def test_a_taken_name_is_reported(self):
+        client_keystore.delete("alice")   # as if alice had registered from elsewhere
+
+        response = self.client.post(reverse("console:users"), {"username": "alice"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Registration failed")
+        self.assertFalse(client_keystore.exists("alice"))
+
+    def test_shows_whether_each_users_key_is_on_this_machine(self):
+        client_keystore.delete("dave")
+
+        body = self.client.get(reverse("console:users")).content.decode()
+
+        self.assertIn("the console can act as them", body)
+        self.assertIn("the console cannot act as them", body)
+
+    def test_a_missing_username_is_reported(self):
+        response = self.client.post(reverse("console:users"), {"username": "  "})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "required")
+
+
+class ABEConsoleTests(ConsoleTestCase):
+    """The fourth mechanism, driven through the same console pages."""
+
+    def setUp(self):
+        import abe_sharing
+
+        if not abe_sharing.AVAILABLE:
+            self.skipTest(abe_sharing.INSTALL_HINT)
+        super().setUp()
+        self.upload("abe", "abe.txt", "alice", "bob,carol")
+
+    def test_detail_page_shows_the_policy_and_who_satisfies_it(self):
+        response = self.client.get(reverse("console:file-detail", args=["abe.txt"]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Attribute-based encryption")
+        self.assertContains(response, "readers.abe.txt")
+        for member in ["alice", "bob", "carol"]:
+            self.assertContains(response, member)
+
+    def test_a_reader_can_view_the_file(self):
+        response = self.client.post(reverse("console:view-as"),
+                                    {"file_id": "abe.txt", "as_user": "carol"})
+
+        self.assertContains(response, "Decrypted successfully")
+
+    def test_share_then_revoke(self):
+        detail = reverse("console:file-detail", args=["abe.txt"])
+
+        shared = self.client.post(detail, {"action": "share", "username": "dave"})
+        self.assertContains(shared, "What that share actually did")
+        self.assertContains(shared, "untouched")
+
+        revoked = self.client.post(detail, {"action": "revoke", "username": "bob"})
+        self.assertContains(revoked, "What that revocation actually did")
+        self.assertContains(revoked, "re-encrypted")
+
+        denied = self.client.post(reverse("console:view-as"),
+                                  {"file_id": "abe.txt", "as_user": "bob"})
+        self.assertContains(denied, "Access Denied")
+        allowed = self.client.post(reverse("console:view-as"),
+                                   {"file_id": "abe.txt", "as_user": "dave"})
+        self.assertContains(allowed, "Decrypted successfully")
+
+    def test_the_mechanisms_page_has_an_abe_tab(self):
+        response = self.client.get(reverse("console:mechanisms"), {"m": "abe"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "a policy over attributes")
+        self.assertContains(response, "readers.abe.txt")
+
+
+class ThresholdPREConsoleTests(ConsoleTestCase):
+    """A PRE file split across several proxies, through the console."""
+
+    def setUp(self):
+        super().setUp()
+        self.client.post(reverse("console:upload"), {
+            "mechanism": "pre", "file": SimpleUploadedFile("split.txt", CONTENT),
+            "file_id": "split.txt", "owner": "alice", "recipients": "bob,carol",
+            "threshold": "2", "shares": "3",
+        })
+
+    def test_upload_splits_each_delegation_across_the_proxies(self):
+        self.assertEqual(
+            sorted(PREGrant.objects.filter(file__file_id="split.txt", recipient_username="bob")
+                   .values_list("proxy_id", flat=True)),
+            [0, 1, 2])
+
+    def test_detail_page_states_the_split(self):
+        response = self.client.get(reverse("console:file-detail", args=["split.txt"]))
+
+        self.assertContains(response, "2-of-3")
+        self.assertContains(response, "fewer than 2 proxies")
+
+    def test_read_then_revoke(self):
+        read = self.client.post(reverse("console:view-as"),
+                                {"file_id": "split.txt", "as_user": "bob"})
+        self.assertContains(read, "Decrypted successfully")
+
+        revoked = self.client.post(reverse("console:file-detail", args=["split.txt"]),
+                                   {"action": "revoke", "username": "bob"})
+        self.assertContains(revoked, "0 cryptographic operations")
+        self.assertFalse(PREGrant.objects.filter(
+            file__file_id="split.txt", recipient_username="bob").exists())
+
+        denied = self.client.post(reverse("console:view-as"),
+                                  {"file_id": "split.txt", "as_user": "bob"})
+        self.assertContains(denied, "Access Denied")
+
+    def test_a_bad_split_is_reported(self):
+        response = self.client.post(reverse("console:upload"), {
+            "mechanism": "pre", "file": SimpleUploadedFile("bad.txt", CONTENT),
+            "file_id": "bad.txt", "owner": "alice", "threshold": "4", "shares": "3",
+        })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Upload failed")
 
 
 class MechanismsPageTests(ConsoleTestCase):
@@ -412,13 +597,13 @@ class MechanismsPageTests(ConsoleTestCase):
         self.assertTemplateUsed(response, "console/mechanisms.html")
         self.assertContains(response, "Naive re-encryption")
 
-    def test_tree_tab_shows_branch_keys(self):
+    def test_tree_tab_shows_the_key_tree(self):
         response = self.client.get(reverse("console:mechanisms"), {"m": "tree"})
 
         self.assertEqual(response.status_code, 200)
-        self.assertContains(response, "n1")
-        self.assertContains(response, "n2")
+        self.assertContains(response, "2:0")
         self.assertContains(response, "rotates")
+        self.assertContains(response, "two encryptions per level")
 
     def test_pre_tab_states_revoke_deletes_a_kfrag_with_no_re_encryption(self):
         response = self.client.get(reverse("console:mechanisms"), {"m": "pre"})
@@ -438,12 +623,12 @@ class MechanismsPageTests(ConsoleTestCase):
 class BannerDisclosureTests(ConsoleTestCase):
     """The honesty invariant, checked across the whole console."""
 
-    def test_every_page_that_decrypts_shows_exactly_one_banner(self):
+    def test_every_page_that_shows_plaintext_carries_the_banner(self):
         """No page may produce plaintext without disclosing how.
 
         Walks every console page. If the rendered body contains the demo file's
-        plaintext, the page must carry one of the two banners -- and never both,
-        since they promise different things.
+        plaintext, the page must carry the demonstration-mode banner. The old
+        red "server decrypts" banner must not appear anywhere.
         """
         pages = [
             ("GET", reverse("console:dashboard"), {}),
@@ -455,11 +640,10 @@ class BannerDisclosureTests(ConsoleTestCase):
             ("GET", reverse("console:file-detail", args=["tree.txt"]), {}),
             ("GET", reverse("console:file-detail", args=["pre.txt"]), {}),
             ("GET", reverse("console:view-as"), {}),
-            ("GET", reverse("console:view-as-shortcut"), {}),
+            ("GET", reverse("console:users"), {}),
             ("POST", reverse("console:view-as"), {"file_id": "naive.txt", "as_user": "carol"}),
             ("POST", reverse("console:view-as"), {"file_id": "tree.txt", "as_user": "carol"}),
             ("POST", reverse("console:view-as"), {"file_id": "pre.txt", "as_user": "carol"}),
-            ("POST", reverse("console:view-as-shortcut"), {"file_id": "naive.txt", "as_user": "carol"}),
             ("POST", reverse("console:file-detail", args=["naive.txt"]),
              {"action": "revoke", "username": "carol"}),
             ("POST", reverse("console:file-detail", args=["naive.txt"]),
@@ -477,37 +661,60 @@ class BannerDisclosureTests(ConsoleTestCase):
                 self.assertEqual(response.status_code, 200)
                 body = response.content.decode()
 
-                has_mode = DEMO_MODE_TAG in body
-                has_shortcut = SHORTCUT_TAG in body
-
-                self.assertFalse(has_mode and has_shortcut,
-                                 f"{url} shows BOTH banners -- ambiguous guarantee")
+                self.assertNotIn(SHORTCUT_TAG, body)
 
                 if plaintext_marker in body:
-                    self.assertTrue(
-                        has_mode or has_shortcut,
+                    self.assertIn(
+                        DEMO_MODE_TAG, body,
                         f"{url} rendered decrypted plaintext with NO banner disclosing it")
-
-    def test_the_two_banners_are_visually_distinct(self):
-        """Different CSS classes, so they can never be confused at a glance.
-
-        Checked against the rendered banner MARKUP, not the raw class name --
-        base.html's stylesheet legitimately defines both classes on every page.
-        """
-        demo = self.client.get(reverse("console:view-as")).content.decode()
-        shortcut = self.client.get(reverse("console:view-as-shortcut")).content.decode()
-
-        self.assertIn('class="banner banner-demo-mode"', demo)
-        self.assertNotIn('class="banner banner-demo-shortcut"', demo)
-        self.assertIn('class="banner banner-demo-shortcut"', shortcut)
-        self.assertNotIn('class="banner banner-demo-mode"', shortcut)
-
-        # And the two stylesheet rules really are different colours.
-        self.assertIn(".banner-demo-mode { background:#fff8e6", demo)
-        self.assertIn(".banner-demo-shortcut { background:#fdeaea", demo)
 
     def test_banner_names_the_user_being_simulated(self):
         response = self.client.post(reverse("console:view-as"),
                                     {"file_id": "naive.txt", "as_user": "carol"})
 
         self.assertContains(response, "simulates carol's local device")
+
+
+class LargeFileConsoleTests(ConsoleTestCase):
+    """The console hands an uploaded file to the client code as a stream."""
+
+    BIG = b"".join(b"CONSOLE-BIG-FILE-LINE-%06d\n" % n for n in range(40_000))   # ~1 MiB
+
+    def upload_big(self):
+        return self.client.post(reverse("console:upload"), {
+            "mechanism": "tree", "file": SimpleUploadedFile("big.txt", self.BIG),
+            "owner": "alice", "recipients": "bob",
+        })
+
+    def test_a_large_upload_travels_in_parts_and_stays_ciphertext(self):
+        from vault import blobs
+
+        response = self.upload_big()
+        self.assertEqual(response.status_code, 302)
+        file = File.objects.get(file_id="big.txt")
+        self.assertGreater(file.blob_parts, 0, "a large file is stored in parts")
+        self.assertGreater(file.blob_size, len(self.BIG))
+        self.assertNotIn(b"CONSOLE-BIG-FILE-LINE", blobs.read_file(file))
+
+    def test_a_large_file_can_be_read_back(self):
+        self.upload_big()
+        read = self.client.post(reverse("console:view-as"),
+                                {"file_id": "big.txt", "as_user": "bob"})
+        self.assertContains(read, "Decrypted successfully")
+        self.assertContains(read, "CONSOLE-BIG-FILE-LINE-039999")
+
+    def test_a_file_too_large_to_preview_says_so_instead_of_loading_it(self):
+        from console import views
+
+        self.upload_big()
+        with mock.patch.object(views, "PREVIEW_LIMIT_BYTES", 100_000):
+            read = self.client.post(reverse("console:view-as"),
+                                    {"file_id": "big.txt", "as_user": "bob"})
+        self.assertContains(read, "Too large to show here")
+        self.assertContains(read, "recipient_client.py big.txt bob")
+        self.assertNotContains(read, "CONSOLE-BIG-FILE-LINE")
+
+    def test_the_file_page_still_shows_a_fingerprint_for_a_large_file(self):
+        self.upload_big()
+        response = self.client.get(reverse("console:file-detail", args=["big.txt"]))
+        self.assertEqual(response.status_code, 200)

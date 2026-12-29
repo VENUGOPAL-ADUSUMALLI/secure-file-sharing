@@ -21,10 +21,18 @@
 
     <label for="owner">Owner username</label>
     <input type="text" name="owner" id="owner" required
-           placeholder="must be registered; tree files use alice/bob/carol/dave">
+           placeholder="must be registered, with their key on this device">
 
     <label for="recipients">Initial recipients <span class="pill">comma separated</span></label>
     <input type="text" name="recipients" id="recipients" placeholder="e.g. bob,carol">
+
+    <label for="threshold">Proxy split <span class="pill">proxy re-encryption only</span></label>
+    <div style="display:flex; gap:8px; align-items:center">
+      <input type="text" name="threshold" id="threshold" value="1" style="width:70px">
+      of
+      <input type="text" name="shares" id="shares" value="1" style="width:70px">
+      proxies must re-encrypt for a reader
+    </div>
 
     <button type="submit">Upload</button>
   </form>
@@ -33,12 +41,12 @@
     <h2 style="margin-top:0">Who can be a recipient</h2>
     <p><strong>Registered users:</strong>
       {% if users %}<span class="mono">{{ users|join:", " }}</span>
-      {% else %}<em>none yet — register via <code>POST /api/users/</code></em>{% endif %}
+      {% else %}<em>none yet — register some on the <a href="{% url 'console:users' %}">Users</a> page</em>{% endif %}
     </p>
-    <p><strong>Key-tree members</strong> (fixed by <code>key_tree.known_paths</code>, and the only
-      valid recipients for a <code>tree</code> upload):
-      <span class="mono">{{ tree_members|join:", " }}</span>
-    </p>
+    <p><strong>Key tree</strong> files accept any registered users, in any number; the
+      tree is sized to fit and grows when someone is added later.</p>
+    <p><strong>Attribute-based encryption</strong> needs <code>charm-crypto</code> installed
+      (see SETUP.md). From here it creates one "readers" attribute for the file.</p>
     <p><strong>Proxy re-encryption</strong> accepts an empty recipient list — sharing is a
       separate, cheap step you can do later from the file's page.</p>
   </div>

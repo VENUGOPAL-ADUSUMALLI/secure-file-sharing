@@ -16,3 +16,13 @@ venv/
 # Django backend
 backend/db.sqlite3
 backend/media/
+backend/staticfiles/
+
+# Deployment secrets (see .env.example)
+.env
+
+# Client keystores, if one is ever pointed inside the checkout
+.vault-keys/
+
+# Cached user identities for benchmark.py (private keys of made-up users)
+.bench-keys/

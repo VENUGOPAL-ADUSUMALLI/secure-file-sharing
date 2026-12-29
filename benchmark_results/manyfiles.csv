@@ -1,0 +1,17 @@
+experiment,operation,mechanism,group,file_mib,split,files,total_ms,client_ms,server_ms,key_ops,requests,bytes_up,reps
+manyfiles,share,naive,,,,1,50.172,40.908,9.263,1,3,422,1
+manyfiles,share,tree,,,,1,51.545,41.244,10.302,1,3,1112,1
+manyfiles,share,pre,,,,1,11.424,0.948,10.476,1,3,486,1
+manyfiles,share,abe,,,,1,17.049,7.38,9.669,1,3,1369,1
+manyfiles,share,naive,,,,4,200.995,163.183,37.813,4,12,1688,1
+manyfiles,share,tree,,,,4,202.854,163.532,39.322,4,12,4448,1
+manyfiles,share,pre,,,,4,46.391,3.879,42.512,4,12,1944,1
+manyfiles,share,abe,,,,4,18.074,7.342,10.732,1,3,1369,1
+manyfiles,share,naive,,,,16,819.36,664.951,154.409,16,48,6774,1
+manyfiles,share,tree,,,,16,832.528,662.36,170.168,16,48,17814,1
+manyfiles,share,pre,,,,16,197.471,15.288,182.183,16,48,7798,1
+manyfiles,share,abe,,,,16,18.195,7.318,10.877,1,3,1365,1
+manyfiles,share,naive,,,,64,3546.606,2899.665,646.941,64,192,27126,1
+manyfiles,share,tree,,,,64,3375.275,2649.822,725.453,64,192,71286,1
+manyfiles,share,pre,,,,64,783.408,61.521,721.886,64,192,31222,1
+manyfiles,share,abe,,,,64,17.946,7.191,10.755,1,3,1365,1

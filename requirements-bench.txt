@@ -1,0 +1,3 @@
+# Only for drawing the benchmark charts (benchmark.py).  Without it the
+# benchmark still runs and writes its tables and CSV files.
+matplotlib>=3.8

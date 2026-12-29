@@ -21,6 +21,7 @@ from unittest import mock
 import umbral_pre
 from django.core.files.uploadedfile import SimpleUploadedFile
 
+import client_keystore
 import file_crypto
 import pre_sharing
 from vault import services
@@ -49,9 +50,10 @@ class PREAPITestCase(VaultAPITestCase):
         return super().share("pre", file_id, recipient, owner=owner)
 
     def pre_revoke(self, file_id, username, owner="alice"):
-        return self.client.post(
+        """One request, sent as `owner`. The body names only who loses access."""
+        return self.api(owner).post(
             "/api/pre/revoke/",
-            {"file_id": file_id, "owner": owner, "revoke": username},
+            {"file_id": file_id, "revoke": username},
             format="json",
         )
 
@@ -328,7 +330,7 @@ class PREEndToEndEncryptionTests(PREAPITestCase):
         dek = pre_sharing.owner_decrypt(
             pre_sharing.capsule_from_bytes(bytes(state.capsule)),
             bytes(state.dek_ciphertext),
-            __import__("vault.services", fromlist=["x"]).load_umbral_secret_key("alice"),
+            client_keystore.load_umbral_secret_key("alice"),
         )
 
         for direction, wire in [("client -> server", outbound),
@@ -342,13 +344,20 @@ class PREEndToEndEncryptionTests(PREAPITestCase):
         self.assertEqual({method for method, _, _ in self.transport.sent}, {"GET"})
 
     def test_the_proxy_step_uses_no_private_key(self):
-        """Patch out every secret-key loader, then run the fetch anyway."""
-        from vault import services
+        """Lock down every key loader and cipher, then run the fetch anyway.
+
+        The one thing left unpatched is the proxy re-encryption itself, which
+        is the operation under test.
+        """
+        carol = self.api("carol")   # logged in before the lockdown
 
         with mock.patch.object(
-                services, "load_umbral_secret_key",
-                side_effect=AssertionError("the proxy step loaded a SECRET key!")):
-            response = self.client.get("/api/pre/file/report.pdf/", {"as_user": "carol"})
+                client_keystore, "load_umbral_secret_key",
+                side_effect=AssertionError("the proxy step loaded a SECRET key!")), \
+             mock.patch.object(
+                client_keystore, "load_user",
+                side_effect=AssertionError("the proxy step loaded a PRIVATE key!")):
+            response = carol.get("/api/pre/file/report.pdf/")
 
         # The server produced a cfrag without touching a single private key.
         self.assertEqual(response.status_code, 200, response.data)
@@ -369,12 +378,11 @@ class PREEndToEndEncryptionTests(PREAPITestCase):
     def test_a_revoked_user_gets_403_from_the_fetch(self):
         self.pre_revoke("report.pdf", "bob")
 
-        response = self.client.get("/api/pre/file/report.pdf/", {"as_user": "bob"})
+        response = self.api("bob").get("/api/pre/file/report.pdf/")
         self.assertEqual(response.status_code, 403)
 
     def test_a_cfrag_minted_for_one_user_is_useless_to_another(self):
-        carol = self.client.get("/api/pre/file/report.pdf/", {"as_user": "carol"}).data
-        from vault import services
+        carol = self.api("carol").get("/api/pre/file/report.pdf/").data
 
         capsule = pre_sharing.capsule_from_bytes(base64.b64decode(carol["capsule_b64"]))
         owner_pk = pre_sharing.public_key_from_bytes(
@@ -384,7 +392,7 @@ class PREEndToEndEncryptionTests(PREAPITestCase):
         with self.assertRaises(Exception):
             pre_sharing.recipient_decrypt(
                 capsule, [cfrag], base64.b64decode(carol["dek_ciphertext_b64"]),
-                services.load_umbral_secret_key("dave"), owner_pk)
+                client_keystore.load_umbral_secret_key("dave"), owner_pk)
 
 
 class PREMechanismComparisonTests(PREAPITestCase):
@@ -402,6 +410,8 @@ class PREMechanismComparisonTests(PREAPITestCase):
 
         self.revoke("naive", "naive.pdf", "Bob")
         self.pre_revoke("pre.pdf", "bob")
+        naive_file.refresh_from_db()
+        pre_file.refresh_from_db()
 
         # naive: the whole file had to be re-encrypted under a new DEK.
         self.assertNotEqual((Path(self.media_root) / naive_file.storage_path).read_bytes(),
@@ -424,7 +434,7 @@ class PREClientSideUploadTests(PREAPITestCase):
         return pre_sharing.owner_decrypt(
             pre_sharing.capsule_from_bytes(bytes(state.capsule)),
             bytes(state.dek_ciphertext),
-            services.load_umbral_secret_key("alice"),
+            client_keystore.load_umbral_secret_key("alice"),
         )
 
     def test_upload_never_sends_plaintext_or_the_dek(self):
@@ -441,16 +451,25 @@ class PREClientSideUploadTests(PREAPITestCase):
         self.assertEqual(len(uploads), 1)
         self.assertEqual(
             set(uploads[0]),
-            {"file_id", "owner", "blob_b64", "capsule_b64",
+            {"file_id", "blob_b64", "capsule_b64",
              "dek_ciphertext_b64", "owner_public_key_b64"},
         )
         self.assertNotIn(CONTENT, base64.b64decode(uploads[0]["blob_b64"]))
 
-    def test_upload_needs_no_secret_key_even_on_the_client(self):
-        """Sealing a DEK for yourself uses only the PUBLIC half of your key."""
+    def test_once_logged_in_an_upload_needs_no_secret_key_even_on_the_client(self):
+        """Sealing a DEK for yourself uses only the PUBLIC half of your key.
+
+        Logging in signs a challenge with the secret key; the upload itself
+        does not touch it.
+        """
+        self.transport.act_as("alice")
+
         with mock.patch.object(
-                services, "load_umbral_secret_key",
-                side_effect=AssertionError("an upload loaded a SECRET key!")):
+                client_keystore, "load_umbral_secret_key",
+                side_effect=AssertionError("an upload loaded a SECRET key!")), \
+             mock.patch.object(
+                client_keystore, "load_user",
+                side_effect=AssertionError("an upload loaded a PRIVATE key!")):
             response = self.upload("pre", "report.pdf", "alice", [])
 
         self.assertEqual(response.status_code, 201, response.data)
@@ -458,9 +477,10 @@ class PREClientSideUploadTests(PREAPITestCase):
     def test_the_upload_endpoint_loads_no_secret_key_and_runs_no_crypto(self):
         self.upload("pre", "a.pdf", "alice", [])
         body = dict(self.posted("/pre/upload/")[0], file_id="b.pdf")
+        alice = self.api("alice")
 
         with self.server_may_not_touch_keys_or_crypto():
-            response = self.client.post("/api/pre/upload/", body, format="json")
+            response = alice.post("/api/pre/upload/", body, format="json")
 
         self.assertEqual(response.status_code, 201, response.data)
         self.assertServerCannotEncrypt()
@@ -469,10 +489,10 @@ class PREClientSideUploadTests(PREAPITestCase):
         self.assertPRECanRead("b.pdf", "bob")
 
     def test_a_plaintext_file_upload_is_rejected(self):
-        response = self.client.post(
+        response = self.api("alice").post(
             "/api/pre/upload/",
             {"file": SimpleUploadedFile("report.pdf", CONTENT),
-             "file_id": "report.pdf", "owner": "alice"},
+             "file_id": "report.pdf"},
             format="multipart",
         )
 
@@ -486,7 +506,7 @@ class PREClientSideUploadTests(PREAPITestCase):
         body = dict(self.posted("/pre/upload/")[0], file_id="b.pdf")
         body["owner_public_key_b64"] = services.umbral_public_key_b64("bob")
 
-        response = self.client.post("/api/pre/upload/", body, format="json")
+        response = self.api("alice").post("/api/pre/upload/", body, format="json")
 
         self.assertEqual(response.status_code, 400)
         self.assertIn("not the one registered", response.data["detail"])
@@ -496,7 +516,7 @@ class PREClientSideUploadTests(PREAPITestCase):
         body = dict(self.posted("/pre/upload/")[0], file_id="b.pdf",
                     capsule_b64=_b64(b"not a capsule"))
 
-        response = self.client.post("/api/pre/upload/", body, format="json")
+        response = self.api("alice").post("/api/pre/upload/", body, format="json")
 
         self.assertEqual(response.status_code, 400)
         self.assertIn("capsule", response.data["detail"])
@@ -511,10 +531,10 @@ class PREClientSideShareTests(PREAPITestCase):
 
     def kfrag_body(self, owner, recipient, minted_by=None, minted_for=None):
         """A share request whose kfrag was minted by/for whoever we say."""
-        sk = services.load_umbral_secret_key(minted_by or owner)
+        sk = client_keystore.load_umbral_secret_key(minted_by or owner)
         pk = services.load_umbral_public_key(minted_for or recipient)
         kfrag = pre_sharing.create_kfrags(sk, sk.public_key(), pk)[0]
-        return {"file_id": "report.pdf", "owner": owner, "recipient": recipient,
+        return {"file_id": "report.pdf", "recipient": recipient,
                 "kfrag_b64": _b64(pre_sharing.kfrag_to_bytes(kfrag))}
 
     def test_share_body_is_one_kfrag(self):
@@ -522,7 +542,7 @@ class PREClientSideShareTests(PREAPITestCase):
 
         shares = self.posted("/pre/share/")
         self.assertEqual(len(shares), 1)
-        self.assertEqual(set(shares[0]), {"file_id", "owner", "recipient", "kfrag_b64"})
+        self.assertEqual(set(shares[0]), {"file_id", "recipient", "kfrag_b64"})
 
     def test_share_never_sends_a_secret_key_or_the_dek(self):
         self.transport.sent.clear()
@@ -530,15 +550,16 @@ class PREClientSideShareTests(PREAPITestCase):
         self.share("report.pdf", "bob")
 
         wire = self.assertNoPlaintextOnTheWire()
-        secret = pre_sharing.secret_key_to_bytes(services.load_umbral_secret_key("alice"))
+        secret = pre_sharing.secret_key_to_bytes(client_keystore.load_umbral_secret_key("alice"))
         self.assertNotIn(_b64(secret), wire)
 
     def test_the_share_endpoint_loads_no_secret_key_and_mints_nothing(self):
         """The owner's job is done by hand; the server may only verify and store."""
         body = self.kfrag_body("alice", "bob")
+        alice = self.api("alice")
 
         with self.server_may_not_touch_keys_or_crypto():
-            response = self.client.post("/api/pre/share/", body, format="json")
+            response = alice.post("/api/pre/share/", body, format="json")
 
         self.assertEqual(response.status_code, 201, response.data)
         self.assertPRECanRead("report.pdf", "bob")
@@ -546,25 +567,35 @@ class PREClientSideShareTests(PREAPITestCase):
     def test_a_kfrag_minted_for_someone_else_is_rejected(self):
         body = self.kfrag_body("alice", "bob", minted_for="carol")
 
-        response = self.client.post("/api/pre/share/", body, format="json")
+        response = self.api("alice").post("/api/pre/share/", body, format="json")
 
         self.assertEqual(response.status_code, 400)
         self.assertIn("does not verify", response.data["detail"])
         self.assertPREDenied("report.pdf", "bob")
 
-    def test_a_kfrag_minted_by_someone_else_is_rejected(self):
-        """dave cannot grant himself access by signing his own kfrag."""
+    def test_a_non_owner_cannot_share_even_with_a_valid_looking_kfrag(self):
+        """dave, logged in as himself, cannot grant himself access."""
         body = self.kfrag_body("alice", "dave", minted_by="dave")
 
-        response = self.client.post("/api/pre/share/", body, format="json")
+        response = self.api("dave").post("/api/pre/share/", body, format="json")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("only the owner", response.data["detail"])
+        self.assertPREDenied("report.pdf", "dave")
+
+    def test_a_kfrag_minted_by_someone_else_is_rejected(self):
+        """Even sent from the owner's session, a kfrag dave signed is refused."""
+        body = self.kfrag_body("alice", "dave", minted_by="dave")
+
+        response = self.api("alice").post("/api/pre/share/", body, format="json")
 
         self.assertEqual(response.status_code, 400)
         self.assertIn("does not verify", response.data["detail"])
         self.assertPREDenied("report.pdf", "dave")
 
     def test_a_garbage_kfrag_is_rejected(self):
-        response = self.client.post("/api/pre/share/", {
-            "file_id": "report.pdf", "owner": "alice", "recipient": "bob",
+        response = self.api("alice").post("/api/pre/share/", {
+            "file_id": "report.pdf", "recipient": "bob",
             "kfrag_b64": _b64(b"not a kfrag"),
         }, format="json")
 
@@ -582,5 +613,5 @@ class PREClientSideShareTests(PREAPITestCase):
 
         self.assertEqual(result["mechanism"], "pre")
         self.assertEqual(self.posted("/pre/revoke/"),
-                         [{"file_id": "report.pdf", "owner": "alice", "revoke": "bob"}])
+                         [{"file_id": "report.pdf", "revoke": "bob"}])
         self.assertPREDenied("report.pdf", "bob")

@@ -4,8 +4,8 @@ pre_recipient_client.py -- a recipient's LOCAL app for proxy-re-encrypted files.
 The PRE counterpart to recipient_client.py.  Same guarantee, reached a
 different way:
 
-    NOTHING DECRYPTED IS EVER SENT BACK TO THE SERVER.  This script issues ONE
-    read-only GET and then does all its work in this process.  The DEK is
+    NOTHING DECRYPTED IS EVER SENT BACK TO THE SERVER.  After logging in, this
+    script issues ONE read-only GET and then does all its work in this process.  The DEK is
     reconstructed here, the file is decrypted here, and both are discarded
     here.  Neither the plaintext nor the DEK crosses the network in either
     direction.
@@ -20,17 +20,26 @@ secret key to recover the DEK.
 
     server  : capsule + your kfrag  ->  cfrag        (no private key involved)
     you     : cfrag + your secret key  ->  DEK       (here, locally)
-    you     : file_crypto.decrypt_file(blob, DEK)    (here, locally)
+    you     : chunked_crypto decrypts the file with the DEK (here, locally)
+
+Several proxies (T-of-N)
+------------------------
+A file can split each delegation across N proxies so that no single one has to
+be trusted.  Then the file fetch carries no cfrag at all: this script asks the
+proxies one by one, each transforms the capsule with its own kfrag fragment,
+and as soon as T of them have answered the DEK can be recovered.  Fewer than T
+cfrags recover nothing -- which is also why fewer than T dishonest proxies
+cannot keep a revoked reader alive.
 
 The step that makes revocation cheap is invisible from here: if the owner
 revoked you, the server simply has no kfrag to transform with, so the fetch
 returns 403.  No file was re-encrypted and nobody else's key changed to lock
 you out.
 
-Simulation caveat (unchanged, BACKEND.md section 5a): the recipient's own
-Umbral secret key is read from the server's DB via load_umbral_secret_key(),
-standing in for a client app that remembers its own key.  Only ever this one
-user's own key.
+The recipient's own Umbral secret key comes from THIS DEVICE's keystore
+(client_keystore.py).  The server has no copy of it.  The same key signs the
+login challenge that proves to the server who is asking -- there is no name in
+the request, so this script can only ever fetch its own user's cfrag.
 
 Usage
 -----
@@ -42,14 +51,21 @@ from __future__ import annotations
 import base64
 import sys
 
-# --- the pre-existing, unmodified file encryption --------------------------
-from file_crypto import decrypt_file
+# --- the file's own encryption: chunked, streamed --------------------------
+import blob_transfer
+import chunked_crypto
 
 # --- the PRE mechanism -----------------------------------------------------
 import pre_sharing
 
 # Transport is shared with the other client scripts -- one client library.
-from owner_client import DEFAULT_BASE_URL, HttpTransport, load_own_umbral_key, lookup_mechanism
+from owner_client import (
+    DEFAULT_BASE_URL,
+    ClientAuthError,
+    HttpTransport,
+    OwnerClientError,
+    load_own_umbral_key,
+)
 
 
 class PRERecipientClientError(Exception):
@@ -81,8 +97,13 @@ def fetch_own_access(file_id: str, username: str, *, transport=None) -> dict | N
     this response is readable by the server that sent it.
     """
     transport = transport or HttpTransport()
+    try:
+        # Prove we hold `username`'s key; the server then answers for them.
+        transport.act_as(username)
+    except ClientAuthError:
+        return None
 
-    status, body = transport.get(f"/api/pre/file/{file_id}/", {"as_user": username})
+    status, body = transport.get(f"/api/pre/file/{file_id}/")
     if status == 403:
         return None
     if status >= 400:
@@ -96,10 +117,29 @@ def fetch_own_access(file_id: str, username: str, *, transport=None) -> dict | N
 # ===========================================================================
 
 
-def download(file_id: str, username: str, *, transport=None) -> bytes | None:
-    """Read a PRE-shared file as `username`, decrypting on this machine.
+def collect_cfrags(file_id: str, shares: int, threshold: int, *, transport) -> list:
+    """Ask the proxies for their cfrags until `threshold` of them have answered.
 
-    Returns the plaintext, or None if this user has no valid kfrag.
+    Each proxy is asked separately and answers only for itself.  A proxy that
+    has no kfrag for us (it was told to delete it, or never had one) answers
+    403 and we move on to the next.  Returns however many we got -- the caller
+    decides whether that is enough.
+    """
+    cfrags = []
+    for proxy_id in range(shares):
+        if len(cfrags) >= threshold:
+            break
+        status, body = transport.get(f"/api/pre/proxy/{proxy_id}/cfrag/{file_id}/")
+        if status == 200:
+            cfrags.append(pre_sharing.cfrag_from_bytes(base64.b64decode(body["cfrag_b64"])))
+    return cfrags
+
+
+def recover_dek(file_id: str, username: str, *, transport=None) -> tuple[dict, bytes] | None:
+    """Fetch our own access to a PRE file and recover its DEK on this machine.
+
+    Returns (the server's answer, the DEK), or None if this user has no valid
+    kfrag or this device has no key for them.
     """
     transport = transport or HttpTransport()
 
@@ -107,32 +147,81 @@ def download(file_id: str, username: str, *, transport=None) -> bytes | None:
     if payload is None:
         return None
 
-    blob = base64.b64decode(payload["blob_b64"])
     capsule = pre_sharing.capsule_from_bytes(base64.b64decode(payload["capsule_b64"]))
     dek_ciphertext = base64.b64decode(payload["dek_ciphertext_b64"])
     owner_pk = pre_sharing.public_key_from_bytes(
         base64.b64decode(payload["owner_public_key_b64"]))
 
-    own_secret_key = _load_own_umbral_key(username)
+    try:
+        own_secret_key = _load_own_umbral_key(username)
+    except OwnerClientError:
+        # No key for this user on this device: a cfrag alone opens nothing.
+        return None
 
     try:
         if payload.get("is_owner"):
             # The owner opens their own capsule directly -- no proxy needed.
             dek = pre_sharing.owner_decrypt(capsule, dek_ciphertext, own_secret_key)
         else:
-            # Combine the server's cfrag with OUR secret key. The server could
-            # not have done this step: it does not have this key.
-            cfrag = pre_sharing.cfrag_from_bytes(base64.b64decode(payload["cfrag_b64"]))
+            threshold = payload.get("threshold", 1)
+            if "cfrag_b64" in payload:
+                # Single proxy: the storage server is the proxy, and its cfrag
+                # came with the file.
+                cfrags = [pre_sharing.cfrag_from_bytes(base64.b64decode(payload["cfrag_b64"]))]
+            else:
+                # T-of-N: collect cfrags from the proxies themselves.
+                cfrags = collect_cfrags(file_id, payload["shares"], threshold,
+                                        transport=transport)
+            if len(cfrags) < threshold:
+                print(f"[pre-recipient] only {len(cfrags)} of the {threshold} proxies "
+                      f"needed would re-encrypt for {username}")
+                return None
+            # Combine the proxies' cfrags with OUR secret key. No proxy could
+            # have done this step: none of them has this key.
             dek = pre_sharing.recipient_decrypt(
-                capsule, [cfrag], dek_ciphertext, own_secret_key, owner_pk)
+                capsule, cfrags, dek_ciphertext, own_secret_key, owner_pk)
     except Exception:
-        # Verification or decryption failed -- treat as denied, mirroring the
-        # None that try_decrypt_as returns in the other mechanisms.
+        # Verification or decryption failed -- treat as denied, as the other
+        # mechanisms' clients do.
         return None
 
-    # The DEK now exists only in this process. Decrypt with the SAME unchanged
-    # file_crypto function the other two mechanisms use.
-    return decrypt_file(blob, dek)
+    # The DEK now exists only in this process.
+    return payload, dek
+
+
+def download(file_id: str, username: str, *, transport=None) -> bytes | None:
+    """Read a PRE-shared file as `username`, decrypting on this machine.
+
+    Returns the plaintext, or None if this user has no valid kfrag.  The
+    file is opened with the same chunked decryption every mechanism uses; the
+    whole plaintext is held in memory, so for a large file use download_to.
+    """
+    transport = transport or HttpTransport()
+    access = recover_dek(file_id, username, transport=transport)
+    if access is None:
+        return None
+    payload, dek = access
+    try:
+        return blob_transfer.open_bytes(transport, payload, dek)
+    except (chunked_crypto.ChunkedCryptoError, blob_transfer.TransferError):
+        return None
+
+
+def download_to(file_id: str, username: str, destination, *, transport=None) -> int | None:
+    """Read a PRE-shared file straight to disk, a chunk at a time.
+
+    `destination` appears only if every chunk authenticated.  Returns the
+    bytes written, or None if this user cannot decrypt the file.
+    """
+    transport = transport or HttpTransport()
+    access = recover_dek(file_id, username, transport=transport)
+    if access is None:
+        return None
+    payload, dek = access
+    try:
+        return blob_transfer.open_to_file(transport, payload, dek, destination)
+    except (chunked_crypto.ChunkedCryptoError, blob_transfer.TransferError):
+        return None
 
 
 # ===========================================================================

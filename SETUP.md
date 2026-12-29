@@ -87,9 +87,93 @@ python -c "import cryptography; print(cryptography.__version__)"  # 50.0.1
 Full test suites:
 
 ```bash
-python -m unittest test_pre_sharing                # 17 tests
-cd backend && python manage.py test                # 168 tests (vault + console)
+python -m unittest test_pre_sharing test_lkh_tree test_abe_sharing test_chunked_crypto   # 97 tests
+cd backend && python manage.py test                # 423 tests (vault + console)
 ```
+
+Two groups of tests are **skipped rather than failed** when their optional
+packages are missing, so a plain `pip install -r requirements.txt` setup
+reports 15 skipped of the 97 and 56 skipped of the 423:
+
+* the ABE tests, without `charm-crypto` (section D) — 15 unit, 50 Django;
+* the S3 tests, without the deployment packages (section E) — 6 Django.
+
+---
+
+## D. Optional: attribute-based encryption (`charm-crypto`)
+
+Only the fourth mechanism (ABE) needs this. Everything else runs without it.
+
+`charm-crypto-framework` is a Python package built on two C libraries, GMP and
+PBC. GMP comes from the system package manager; PBC usually has to be built
+from source. On Ubuntu / Debian:
+
+```bash
+# 1. build tools and GMP
+sudo apt-get update
+sudo apt-get install -y build-essential autoconf automake libtool autoconf-archive \
+     flex bison libgmp-dev libssl-dev python3.11-dev git
+
+# 2. PBC, from source
+git clone --depth 1 https://github.com/blynn/pbc.git /tmp/pbc
+cd /tmp/pbc && autoreconf -fi && ./configure && make -j2 && sudo make install && sudo ldconfig
+
+# 3. the Python package, into the project's virtualenv
+cd -                                     # back to the project
+source env/bin/activate
+pip install -r requirements-abe.txt      # or: uv pip install -r requirements-abe.txt
+
+# 4. check
+python -c "import abe_sharing; print('ABE available:', abe_sharing.AVAILABLE)"
+python abe_sharing.py                    # a small end-to-end demo
+```
+
+On macOS: `brew install gmp pbc openssl@3`, then step 3.
+
+If `python3.11-dev` is not available from apt (the project's Python came from
+`uv`), leave it out of step 1: `uv`-managed Pythons ship their own headers.
+
+---
+
+## E. Optional: deployment packages (PostgreSQL, S3, Docker)
+
+Nothing here is needed to develop or to run the main tests. It is for running
+the server the way it would be deployed — see `DEPLOY.md` for the whole story.
+
+```bash
+source env/bin/activate
+pip install -r requirements-deploy.txt     # django-storages, boto3, psycopg, gunicorn
+pip install -r requirements-test.txt       # moto: an in-memory imitation of S3
+
+cd backend && python manage.py test vault.tests.test_deployment   # 21 tests, none skipped
+```
+
+With these installed the 6 S3 tests run instead of skipping. They talk to
+`moto`, not to AWS: no account, no credentials and no network are involved.
+
+To run the whole stack (API + PostgreSQL + an S3-compatible store) in Docker:
+
+```bash
+cp .env.example .env          # then set DJANGO_SECRET_KEY in it
+docker compose up --build
+```
+
+---
+
+## F. Running the benchmark
+
+```bash
+source env/bin/activate
+pip install -r requirements-bench.txt     # matplotlib -- only needed for the charts
+python benchmark.py --quick               # about a minute
+python benchmark.py                       # the full standard run, a few minutes
+```
+
+It writes tables, CSVs and charts to `benchmark_results/`. The first standard
+run generates about a thousand user identities (RSA keys are slow to make) and
+caches them in `.bench-keys/`, which is git-ignored; later runs reuse them.
+ABE is measured if `charm-crypto` is installed and left out otherwise. See
+BACKEND.md section 13 for how to read the results.
 
 ---
 

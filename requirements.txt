@@ -14,3 +14,9 @@ umbral-pre==0.11.0
 # Django REST backend that wraps those modules (see BACKEND.md)
 Django==5.2.17
 djangorestframework==3.18.1
+
+# Attribute-based encryption (mechanism 4) is optional and lives in
+# requirements-abe.txt, because it needs C libraries built first (SETUP.md D).
+
+# A deployed server (PostgreSQL, S3, gunicorn) needs requirements-deploy.txt
+# as well; development and the tests do not. See DEPLOY.md.

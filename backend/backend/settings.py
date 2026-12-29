@@ -10,32 +10,63 @@ For the full list of settings and their values, see
 https://docs.djangoproject.com/en/6.1/ref/settings/
 """
 
+import os
 import sys
 from pathlib import Path
+
+from django.core.exceptions import ImproperlyConfigured
+
+from . import env
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-# REPO_ROOT is the secure-file-sharing checkout that contains the ORIGINAL,
-# UNMODIFIED crypto modules: file_crypto.py, users.py, naive_revocation.py and
-# key_tree.py.  The Django project lives one level down in backend/, so we put
-# the repo root on sys.path here -- settings are imported before any app code,
-# so by the time vault/services.py runs `import naive_revocation` it resolves.
+# REPO_ROOT is the secure-file-sharing checkout that contains the crypto
+# modules and the client scripts (file_crypto.py, users.py, pre_sharing.py,
+# lkh_tree.py, owner_client.py, ...).  The Django project lives one level down
+# in backend/, so we put the repo root on sys.path here -- settings are imported
+# before any app code, so by the time vault/services.py runs
+# `import pre_sharing` it resolves.
 REPO_ROOT = BASE_DIR.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 
-# Quick-start development settings - unsuitable for production
-# See https://docs.djangoproject.com/en/6.1/howto/deployment/checklist/
+# --- Configuration from the environment --------------------------------------
+# Every deployment-specific value comes from an environment variable (see
+# backend/env.py, .env.example and DEPLOY.md).  With none set, the values below
+# are the development defaults: DEBUG on, SQLite, blobs on local disk -- so a
+# fresh checkout runs with no setup at all.
 
-# SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-6qof*1gyq5wq1u&mtdugvn+*flui0%no6$$do560josv1b#vb='
+_DEV_SECRET_KEY = 'django-insecure-6qof*1gyq5wq1u&mtdugvn+*flui0%no6$$do560josv1b#vb='
 
-# SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+try:
+    DEBUG = env.flag(os.environ, "DJANGO_DEBUG", True)
+    ALLOWED_HOSTS = env.words(os.environ, "DJANGO_ALLOWED_HOSTS")
+    CSRF_TRUSTED_ORIGINS = env.words(os.environ, "DJANGO_CSRF_TRUSTED_ORIGINS")
+    _DATABASE = env.database(os.environ, BASE_DIR)
+    _BLOB_STORAGE = env.blob_storage(os.environ)
+    # The demonstration console acts as users whose private keys are on THIS
+    # machine.  A deployed server holds no user keys, so there the console has
+    # nothing to act with and is switched off unless asked for.
+    VAULT_ENABLE_CONSOLE = env.flag(os.environ, "VAULT_ENABLE_CONSOLE", DEBUG)
+    _BEHIND_TLS_PROXY = env.flag(os.environ, "DJANGO_BEHIND_TLS_PROXY", False)
+except env.ConfigError as exc:
+    raise ImproperlyConfigured(str(exc))
 
-ALLOWED_HOSTS = []
+# The key in this file is public (it is in the repository), so it is accepted
+# only while DEBUG is on.  A deployment must supply its own.
+SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY") or _DEV_SECRET_KEY
+if not DEBUG and SECRET_KEY == _DEV_SECRET_KEY:
+    raise ImproperlyConfigured(
+        "DJANGO_DEBUG is off, so DJANGO_SECRET_KEY must be set to a private random value")
+
+if _BEHIND_TLS_PROXY:
+    # TLS ends at a load balancer that forwards plain HTTP and says so in a
+    # header.  Trust that header, and keep cookies to HTTPS.
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
 
 
 # Application definition
@@ -68,6 +99,16 @@ MIDDLEWARE = [
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
 
+if not DEBUG:
+    # In a deployment nothing else serves the admin's CSS; WhiteNoise does it
+    # from inside the app when it is installed (requirements-deploy.txt).
+    try:
+        import whitenoise  # noqa: F401
+    except ImportError:
+        pass
+    else:
+        MIDDLEWARE.insert(1, 'whitenoise.middleware.WhiteNoiseMiddleware')
+
 ROOT_URLCONF = 'backend.urls'
 
 TEMPLATES = [
@@ -91,12 +132,11 @@ WSGI_APPLICATION = 'backend.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/6.1/ref/settings/#databases
 
-DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
-    }
-}
+# SQLite by default; PostgreSQL (for instance Amazon RDS) when DATABASE_URL is
+# set -- see backend/env.py.
+DATABASES = {'default': _DATABASE}
+
+DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 
 # Password validation
@@ -134,23 +174,74 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/6.1/howto/static-files/
 
 STATIC_URL = 'static/'
+# Where `manage.py collectstatic` gathers the admin's CSS for a deployment.
+STATIC_ROOT = BASE_DIR / 'staticfiles'
 
 # --- Encrypted blob storage -------------------------------------------------
-# Ciphertext blobs are written to the local filesystem under backend/media/.
-# This simulates an object store (S3): the server holds only opaque ciphertext,
-# never a plaintext file and never an unwrapped DEK.  Everything else (file
-# metadata, wrapped keys, user registry) lives in SQLite via Django models.
+# Ciphertext blobs go through Django's storage API (vault/blobs.py):
+#
+#   VAULT_STORAGE=local (default)  files under backend/media/
+#   VAULT_STORAGE=s3               an S3 bucket, via django-storages
+#
+# Either way the store holds only opaque ciphertext -- never a plaintext file
+# and never an unwrapped DEK.  Everything else (file metadata, wrapped keys,
+# the user registry) lives in the database.
 MEDIA_URL = 'media/'
 MEDIA_ROOT = BASE_DIR / 'media'
 
-# --- Django REST Framework --------------------------------------------------
-# This is a study/demo backend: no authentication layer.  The caller states who
-# they are via `owner`/`as_user` parameters and the CRYPTO decides whether that
-# actually grants access -- which is the whole point of the E2EE model.
-REST_FRAMEWORK = {
-    'DEFAULT_AUTHENTICATION_CLASSES': [],
-    'DEFAULT_PERMISSION_CLASSES': ['rest_framework.permissions.AllowAny'],
+STORAGES = {
+    'default': _BLOB_STORAGE,
+    'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'},
 }
+
+# --- Large files -------------------------------------------------------------
+# A ciphertext up to this size may travel inline, base64 inside a JSON request
+# or response.  Anything larger goes through an upload session, in parts, and
+# is streamed back -- see vault/blobs.py.
+VAULT_INLINE_BLOB_BYTES = 1024 * 1024
+
+try:
+    # The largest single part of an upload session, and the largest whole file.
+    VAULT_MAX_PART_BYTES = env.integer(os.environ, "VAULT_MAX_PART_BYTES", 8 * 1024 * 1024)
+    VAULT_MAX_BLOB_BYTES = env.integer(
+        os.environ, "VAULT_MAX_BLOB_BYTES", 5 * 1024 * 1024 * 1024)
+
+    # How many unfinished upload sessions one user may hold, and how long an
+    # abandoned one is kept before `manage.py purge_uploads` deletes it.
+    VAULT_MAX_OPEN_UPLOADS = env.integer(os.environ, "VAULT_MAX_OPEN_UPLOADS", 10)
+    VAULT_UPLOAD_TTL_HOURS = env.integer(os.environ, "VAULT_UPLOAD_TTL_HOURS", 24)
+except env.ConfigError as exc:
+    raise ImproperlyConfigured(str(exc))
+
+# A JSON request body larger than this is refused outright.  Inline blobs are
+# capped far below it; the limit exists so nobody can post an enormous body.
+DATA_UPLOAD_MAX_MEMORY_SIZE = 16 * 1024 * 1024
+
+# --- Django REST Framework --------------------------------------------------
+# Every endpoint requires a logged-in caller unless a view opts out (register,
+# the public key directory and the two login steps are open).  A caller proves
+# who they are by signing a challenge with their own secret key -- see
+# auth_protocol.py and vault/auth.py -- and the server takes their identity
+# from the resulting token, never from a name in the request.
+REST_FRAMEWORK = {
+    'DEFAULT_AUTHENTICATION_CLASSES': ['vault.auth.VaultTokenAuthentication'],
+    'DEFAULT_PERMISSION_CLASSES': ['rest_framework.permissions.IsAuthenticated'],
+}
+
+
+# --- Proxy re-encryption: how many proxies ----------------------------------
+# A PRE file can split each delegation across several proxies (T-of-N), so that
+# no single proxy can keep a revoked user alive.  This is how many proxies this
+# deployment runs.  They are INDEPENDENT IN LOGIC -- each has its own endpoints
+# and touches only its own kfrags -- but in this project they all live in one
+# server process and one database, so their independence is simulated, not
+# physical.  See BACKEND.md section 7.
+PRE_PROXY_COUNT = 5
+
+# Fault injection, for tests and demonstrations ONLY: the ids of proxies that
+# misbehave by ACKNOWLEDGING a revocation while secretly keeping the kfrag.
+# Empty in normal operation.
+PRE_DISHONEST_PROXIES = []
 
 
 # Email

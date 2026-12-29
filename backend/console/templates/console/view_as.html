@@ -44,6 +44,14 @@
           <pre class="content">{{ outcome.content }}</pre>
         {% endif %}
       </div>
+    {% elif outcome.state == "too_large" %}
+      <div class="note">
+        <strong>Too large to show here</strong> — the encrypted file is {{ outcome.size|filesizeformat }}
+        and this page only previews files up to {{ outcome.limit|filesizeformat }}, because showing
+        a file means holding all of it in memory. A reader saves a large file with their own
+        client, which decrypts it to disk a chunk at a time:
+        <pre class="content">python recipient_client.py {{ file.file_id }} {{ as_user }} &lt;save-path&gt;</pre>
+      </div>
     {% elif outcome.state == "denied" %}
       <div class="denied">
         <strong>Access Denied</strong> — this user has been revoked.
@@ -66,8 +74,10 @@
   {% endif %}
 
   <p class="note">
-    Want to see the contrast? The
-    <a href="{% url 'console:view-as-shortcut' %}?file_id={{ selected_id|urlencode }}&amp;as_user={{ as_user|urlencode }}">demo-shortcut version of this page</a>
-    asks the server to decrypt instead — and is marked with a different, red banner.
+    The vault itself cannot produce this plaintext: it stores no private key, so
+    there is no server-side way to read a naive or proxy-re-encrypted file. This
+    page can only because it stands in for the selected user's device and that
+    user's key is in this machine's keystore. Pick a user whose key is not here
+    and the read is denied before it starts.
   </p>
 {% endblock %}

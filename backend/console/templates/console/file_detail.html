@@ -8,6 +8,13 @@
     ciphertext <span class="mono">{{ blob }}</span>
   </p>
 
+  {% if file.mechanism == "pre" %}
+    <p class="note">Delegations are split <strong>{{ summary.threshold }}-of-{{ summary.shares }}</strong>
+      across proxies{% if summary.shares == 1 %}: a single proxy, which must be trusted to delete a
+      revoked reader's kfrag{% else %}: a reader needs cfrags from {{ summary.threshold }} of them, so
+      a revocation holds as long as fewer than {{ summary.threshold }} proxies keep their fragment{% endif %}.</p>
+  {% endif %}
+
   <h2>Members with access</h2>
   {% if members %}
     <table>
@@ -36,12 +43,18 @@
     <div class="card"><em>Nobody but the owner currently has access.</em></div>
   {% endif %}
 
-  {% if file.mechanism == "tree" and branches %}
-    <h2>Branch keys</h2>
+  {% if file.mechanism == "tree" and tree_rows %}
+    <h2>Key tree</h2>
     <table>
-      <tr><th>Branch</th><th>Key fingerprint</th></tr>
-      {% for name, fp in branches.items %}<tr><td class="mono">{{ name }}</td><td class="mono">{{ fp }}</td></tr>{% endfor %}
+      <tr><th>Node</th><th>Role</th><th>Key version</th></tr>
+      {% for row in tree_rows %}<tr><td class="mono">{{ row.name }}</td><td>{{ row.role }}</td><td class="mono">{{ row.version }}</td></tr>{% endfor %}
     </table>
+    <p class="note">
+      Nodes are named <code>height:index</code>; height 0 is the leaves. A member holds
+      the keys on the path from their leaf to the root and no others. The vault stores
+      only <em>encrypted</em> node keys, so this table can show how often each key has
+      been replaced, but not the keys.
+    </p>
   {% endif %}
 
   <h2>Share with someone new</h2>
@@ -63,6 +76,13 @@
       are untouched. Revoking is the mirror image: it deletes that one row and
       performs <strong>zero</strong> cryptographic operations.
     </p>
+  {% elif file.mechanism == "abe" %}
+    <p class="note">
+      This file is sealed under the policy <code>{{ summary.policy }}</code>. Sharing
+      issues the newcomer an attribute key — on the owner's device, simulated here —
+      and leaves the file untouched. Revoking moves the attribute to a new version:
+      every remaining reader is issued a new key and the file is re-encrypted.
+    </p>
   {% elif file.mechanism == "naive" %}
     <p class="note">
       Sharing a naive file is cheap: the owner unwraps the existing DEK and wraps
@@ -72,9 +92,10 @@
     </p>
   {% else %}
     <p class="note">
-      The <code>{{ file.mechanism }}</code> mechanism fixes its members at upload
-      time — <code>key_tree.py</code> has no join operation, so there is no
-      incremental share step in this backend.
+      Sharing a key-tree file puts the newcomer at a free leaf: their leaf key is
+      wrapped under their own public key and connected to the keys the tree already
+      uses — on the owner's device, simulated here. No key is replaced and the file
+      is not re-encrypted. If the tree is full it grows by one level first.
     </p>
   {% endif %}
 
@@ -118,25 +139,26 @@
         </tr>
       </table>
 
-      {% if result.branches %}
-        <h2>Branch keys — which rotated, which did not</h2>
+      {% if result.tree_changes %}
+        <h2>Key tree — which keys were replaced, which were not</h2>
         <table>
-          <tr><th>Branch</th><th>Before</th><th>After</th><th>Result</th></tr>
-          {% for branch in result.branches %}
+          <tr><th>Node</th><th>Version before</th><th>Version after</th><th>Result</th></tr>
+          {% for node in result.tree_changes %}
             <tr>
-              <td class="mono">{{ branch.name }}</td>
-              <td class="mono">{{ branch.before }}</td>
-              <td class="mono">{{ branch.after }}</td>
-              <td>{% if branch.rotated %}<span class="rotated">rotated</span>
+              <td class="mono">{{ node.name }}</td>
+              <td class="mono">{{ node.before }}</td>
+              <td class="mono">{{ node.after }}</td>
+              <td>{% if node.rotated %}<span class="rotated">rotated</span>
                   {% else %}<span class="unchanged">untouched</span>{% endif %}</td>
             </tr>
           {% endfor %}
         </table>
         <p class="note">
-          Only the revoked member's branch is rotated. Everyone under the other
-          branch keeps the key they already had — that is what makes the tree's
-          revocation cost grow with the tree's <em>depth</em> rather than with the
-          number of members.
+          {{ result.tree_rotated }} key{{ result.tree_rotated|pluralize }} replaced,
+          {{ result.tree_untouched }} left alone. Only the keys on the revoked member's
+          path change; everyone under a different subtree keeps the keys they already
+          had — that is what makes the tree's revocation cost grow with the tree's
+          <em>height</em> rather than with the number of members.
         </p>
       {% endif %}
 

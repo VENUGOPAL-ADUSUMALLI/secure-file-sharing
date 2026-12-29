@@ -1,0 +1,7 @@
+# OPTIONAL: only the attribute-based-encryption mechanism (abe_sharing.py)
+# needs this. Everything else in the project runs without it, and the ABE
+# tests are skipped when it is missing.
+#
+# It is a C extension built on the GMP and PBC libraries, which must be
+# installed first -- see SETUP.md, section D.
+charm-crypto-framework==0.62

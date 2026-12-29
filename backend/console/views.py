@@ -1,43 +1,49 @@
 """
 Demonstration console: server-rendered pages over the existing vault API.
 
-This module contains NO cryptography.  Every operation is delegated to code
-that already exists and is unmodified:
+This module contains NO cryptography.  Every operation is delegated to the
+client scripts, which talk to the API exactly as they would from another
+machine -- including logging in:
 
+    register  -> owner_client.register(...)      (keys generated in THIS machine's
+                                                  keystore; public keys sent to the API)
     uploads   -> owner_client.upload(...)        (encrypts as the owner, then POSTs
                                                   ciphertext to /api/<mechanism>/upload/)
     shares    -> owner_client.share(...)         (naive: one wrapped key; pre: one kfrag)
-    revokes   -> owner_client.revoke(...)        (naive/tree) or /api/pre/revoke/
+    revokes   -> owner_client.revoke(...)        (all three mechanisms)
     reads     -> recipient_client.download(...) / pre_recipient_client.download(...)
     metadata  -> vault.views._file_summary(...)
 
 THE HONESTY RULE FOR THIS PACKAGE
 ---------------------------------
-Two banners, visually distinct, defined in templates/console/_banner_*.html:
+One banner, defined in templates/console/_banner_demo_mode.html:
 
   BANNER_DEMO_MODE ("Demonstration mode", amber)
       Shown on every page that runs owner_client / recipient_client logic.
       Those scripts represent a user's own device; here they run inside the
-      server process, so the device separation is SIMULATED.
-
-  BANNER_DEMO_SHORTCUT ("Demo shortcut", red)
-      Shown on pages that call a /api/*/demo-*-shortcut/ endpoint, where the
-      server genuinely decrypts and hands back plaintext.
+      server process, using the keystore on the server machine, so the device
+      separation is SIMULATED.
 
 Every view below that causes an encrypt, a decrypt or a re-encrypt, or that
-uses a user's private key, sets exactly one of these. A view that sets neither
-does none of that -- see console/tests.py, which asserts that page-by-page.
+uses a user's private key, sets it.  A view that does not set it does none of
+that -- see console/tests.py, which asserts that page-by-page.
+
+There used to be a second, red banner for pages where the SERVER decrypted a
+file via a /demo-*-shortcut/ endpoint.  Those endpoints are gone: the vault
+holds no private key, so it has nothing to decrypt with.  The console can still
+show plaintext only because it is standing in for a user's device and that
+user's key is in the local keystore.
 """
 
 import base64
-import hashlib
 
 from django.contrib import messages
 from django.http import Http404
 from django.shortcuts import redirect, render
 from django.urls import reverse
 
-import key_tree
+import client_keystore
+import lkh_topology
 import owner_client
 import pre_recipient_client
 import recipient_client
@@ -46,14 +52,14 @@ from vault.views import _file_summary
 
 from .transport import InProcessTransport
 
-# Banner identifiers. Templates switch on these; tests assert on them.
+# Banner identifier. Templates switch on it; tests assert on it.
 BANNER_DEMO_MODE = "demo_mode"
-BANNER_DEMO_SHORTCUT = "demo_shortcut"
 
 MECHANISM_LABELS = {
     File.NAIVE: "Naive re-encryption",
     File.TREE: "Key tree",
     File.PRE: "Proxy re-encryption",
+    File.ABE: "Attribute-based encryption",
 }
 
 
@@ -84,27 +90,53 @@ def _members(file):
 
 def _blob_fingerprint(file):
     """Short hash of the stored ciphertext -- used to show what revocation did."""
-    from vault.services import read_blob
+    from vault import blobs
 
-    return hashlib.sha256(read_blob(file.storage_path)).hexdigest()[:16]
+    return blobs.digest_of(file)[:16]
 
 
-def _branch_fingerprints(file):
-    """Short hash per tree branch key, so rotation is visible."""
+def _tree_nodes(file):
+    """The key tree's shape: {node: key version}, for nodes some member is under.
+
+    Versions are not secret -- they only say how many times a node's key has
+    been replaced -- which makes them the honest way to SHOW a rotation: the
+    console cannot show the keys themselves, because nobody but the members
+    has them.
+    """
     if file.mechanism != File.TREE:
         return {}
     state = TreeState.objects.get(file=file)
-    return {
-        name: hashlib.sha256(key.encode()).hexdigest()[:12]
-        for name, key in sorted(state.node_keys.items())
-        if name in {"n1", "n2"}
-    }
+    live = lkh_topology.occupied(state.members, state.height)
+    return {node: version for node, version in state.versions.items() if node in live}
+
+
+def _node_order(node):
+    height, index = lkh_topology.parse(node)
+    return (-height, index)      # root first, then down, left to right
+
+
+def _tree_rows(file):
+    """Rows for the 'Key tree' table: one per level, root first."""
+    if file.mechanism != File.TREE:
+        return []
+    state = TreeState.objects.get(file=file)
+    at_leaf = {leaf: name for name, leaf in state.members.items()}
+    rows = []
+    for node in sorted(_tree_nodes(file), key=_node_order)[:31]:
+        height, index = lkh_topology.parse(node)
+        rows.append({
+            "name": node,
+            "version": state.versions[node],
+            "role": ("root (wraps the DEK)" if height == state.height
+                     else f"leaf of {at_leaf.get(index, '?')}" if height == 0
+                     else "inner node"),
+        })
+    return rows
 
 
 def _candidate_users(file=None):
     """Usernames the 'view as' selector should offer."""
     names = set(UserAccount.objects.values_list("username", flat=True))
-    names |= set(key_tree.known_paths)          # tree members need no registration
     if file is not None:
         names.add(file.owner_username)
         names |= set(_members(file))
@@ -213,6 +245,11 @@ def upload(request):
         recipients = [r.strip() for r in request.POST.get("recipients", "").split(",") if r.strip()]
         file_id = (request.POST.get("file_id") or "").strip() or (
             upload_file.name if upload_file else "")
+        try:
+            threshold = int(request.POST.get("threshold") or 1)
+            shares = int(request.POST.get("shares") or 1)
+        except ValueError:
+            threshold = shares = 0
 
         if not upload_file or not owner:
             messages.error(request, "A file and an owner are both required.")
@@ -222,8 +259,11 @@ def upload(request):
             transport = InProcessTransport(request)
             try:
                 # The real client-side flow: encrypt locally -> POST ciphertext.
-                owner_client.upload(mechanism, file_id, owner, upload_file.read(),
-                                    recipients, transport=transport)
+                # The uploaded file is handed over as a stream, so a large
+                # one is encrypted and sent a chunk at a time.
+                owner_client.upload(mechanism, file_id, owner, upload_file,
+                                    recipients, threshold=threshold, shares=shares,
+                                    transport=transport)
             except owner_client.OwnerClientError as exc:
                 messages.error(request, f"Upload failed: {exc}")
             else:
@@ -233,7 +273,6 @@ def upload(request):
     return render(request, "console/upload.html", {
         "mechanisms": [(key, MECHANISM_LABELS[key]) for key in MECHANISM_LABELS],
         "users": sorted(UserAccount.objects.values_list("username", flat=True)),
-        "tree_members": sorted(key_tree.known_paths),
         "banner": BANNER_DEMO_MODE,
         "banner_user": owner or "the owner",
     })
@@ -285,7 +324,7 @@ def file_detail(request, file_id):
         "label": MECHANISM_LABELS[file.mechanism],
         "members": _members(file),
         "blob": _blob_fingerprint(file),
-        "branches": _branch_fingerprints(file),
+        "tree_rows": _tree_rows(file),
         "candidates": _candidate_users(file),
         "banner": banner,
         "banner_user": file.owner_username,
@@ -300,33 +339,48 @@ def _do_revoke(request, file, username):
         return None
 
     blob_before = _blob_fingerprint(file)
-    branches_before = _branch_fingerprints(file)
+    nodes_before = _tree_nodes(file)
+
+    # The real client-side flow, for every mechanism. The owner logs in with
+    # their own key, then:
+    #   naive/tree -> fetch -> local re-encrypt -> commit
+    #   pre        -> one request asking the proxy to delete a kfrag
+    transport = InProcessTransport(request)
+    try:
+        owner_client.revoke(file.file_id, file.owner_username, username,
+                            file.mechanism, transport=transport)
+    except owner_client.OwnerClientError as exc:
+        messages.error(request, f"Revoke failed: {exc}")
+        return None
 
     if file.mechanism == File.PRE:
-        # No client simulation: this is a plain server-side delete, no crypto.
-        transport = InProcessTransport(request)
-        status, body = transport.post_json("/api/pre/revoke/", {
-            "file_id": file.file_id, "owner": file.owner_username, "revoke": username,
-        })
-        if status != 200:
-            messages.error(request, f"Revoke failed ({status}): {body.get('detail', body)}")
-            return None
         crypto_note = "0 cryptographic operations -- one kfrag row deleted."
     else:
-        # The real client-side flow: fetch -> local re-encrypt -> commit.
-        transport = InProcessTransport(request)
-        try:
-            owner_client.revoke(file.file_id, file.owner_username, username,
-                                file.mechanism, transport=transport)
-        except owner_client.OwnerClientError as exc:
-            messages.error(request, f"Revoke failed: {exc}")
-            return None
         crypto_note = ("new DEK, whole file re-encrypted, keys re-wrapped "
                        "for everyone who kept access.")
+    if file.mechanism == File.ABE:
+        crypto_note = ("the file's reader attribute moved to a new version: a fresh ABE key "
+                       "was issued to every remaining reader and the file was re-encrypted "
+                       "under the new version.")
+    if file.mechanism == File.TREE:
+        crypto_note = ("new DEK, whole file re-encrypted; only the keys on the revoked "
+                       "member's path were replaced -- at most two encryptions per level.")
 
     file.refresh_from_db()
     blob_after = _blob_fingerprint(file)
-    branches_after = _branch_fingerprints(file)
+    nodes_after = _tree_nodes(file)
+
+    # For the tree: exactly which node keys were replaced and which were not.
+    # (The revoked member's own leaf is simply gone, so it is not listed.)
+    tree_changes = [
+        {"name": node,
+         "before": nodes_before.get(node, "-"),
+         "after": nodes_after[node],
+         "rotated": nodes_before.get(node) != nodes_after[node]}
+        for node in sorted(nodes_after, key=_node_order)
+    ]
+    rotated = [row for row in tree_changes if row["rotated"]]
+    untouched = [row for row in tree_changes if not row["rotated"]]
 
     messages.success(request, f"Revoked '{username}'.")
     return {
@@ -337,14 +391,10 @@ def _do_revoke(request, file, username):
         "blob_before": blob_before,
         "blob_after": blob_after,
         "blob_changed": blob_before != blob_after,
-        # For the tree: exactly which branch key rotated and which did not.
-        "branches": [
-            {"name": name,
-             "before": branches_before.get(name),
-             "after": branches_after.get(name),
-             "rotated": branches_before.get(name) != branches_after.get(name)}
-            for name in sorted(set(branches_before) | set(branches_after))
-        ],
+        # Every replaced key, and a sample of the ones left alone.
+        "tree_changes": rotated + untouched[:12],
+        "tree_rotated": len(rotated),
+        "tree_untouched": len(untouched),
         "exchanges": transport.exchanges,
         "redirect": False,
     }
@@ -354,19 +404,11 @@ def _do_share(request, file, username):
     """Add a recipient after upload, by running the owner's client code here.
 
     naive -> owner_client.share_naive: unwrap the DEK, wrap it for one more key.
+    tree  -> owner_client.share_tree:  put the newcomer at a free leaf of the tree.
     pre   -> owner_client.share_pre:   mint a kfrag with the owner's secret key.
-    tree  -> not possible: key_tree.py has no join operation.
     """
     if not username:
         messages.error(request, "Pick a user to share with.")
-        return None
-
-    if file.mechanism == File.TREE:
-        messages.error(
-            request,
-            "The tree mechanism has no incremental share step in this backend -- "
-            "members are fixed at upload time, because key_tree.py has no join "
-            "operation. Naive and proxy re-encryption files can be shared after upload.")
         return None
 
     blob_before = _blob_fingerprint(file)
@@ -384,6 +426,17 @@ def _do_share(request, file, username):
                        "The file, its DEK and the capsule are untouched.")
         messages.success(
             request, f"Shared with '{username}' -- one kfrag stored, nothing re-encrypted.")
+    elif file.mechanism == File.ABE:
+        crypto_note = ("the newcomer was issued an attribute key carrying this file's reader "
+                       "attribute. The file and its sealed DEK are untouched.")
+        messages.success(
+            request, f"Shared with '{username}' -- one attribute key issued, nothing re-encrypted.")
+    elif file.mechanism == File.TREE:
+        crypto_note = ("the newcomer was put at a free leaf of the key tree and connected "
+                       "to the keys already in use. No key was replaced and the file is "
+                       "untouched.")
+        messages.success(
+            request, f"Shared with '{username}' -- joined the key tree, nothing re-encrypted.")
     else:
         crypto_note = ("the owner unwrapped the existing DEK and wrapped it for one more "
                        "public key. The file and everyone else's keys are untouched.")
@@ -409,6 +462,10 @@ def _do_share(request, file, username):
 # ===========================================================================
 
 
+# The largest file this page will decrypt in order to display it.
+PREVIEW_LIMIT_BYTES = 8 * 1024 * 1024
+
+
 def view_as(request):
     """Act as any user and try to read a file, via the real client scripts.
 
@@ -426,7 +483,12 @@ def view_as(request):
     outcome = None
     transport = InProcessTransport(request)
 
-    if request.method == "POST" and file is not None and as_user:
+    if request.method == "POST" and file is not None and as_user \
+            and file.blob_size > PREVIEW_LIMIT_BYTES:
+        # Showing a file on this page means holding all of it in memory. A
+        # large file is read to disk by the reader's own client instead.
+        outcome = {"state": "too_large", "size": file.blob_size, "limit": PREVIEW_LIMIT_BYTES}
+    elif request.method == "POST" and file is not None and as_user:
         reader = _reader_for(file)
         try:
             if file.mechanism == File.PRE:
@@ -460,53 +522,53 @@ def view_as(request):
     })
 
 
-def view_as_shortcut(request):
-    """The same read, via the server-side demo shortcut -- for contrast.
+# ===========================================================================
+# 5. Users -- register an identity on this machine
+# ===========================================================================
 
-    This calls /api/<mechanism>/demo-download-shortcut/, where the SERVER
-    decrypts and returns plaintext over HTTP. It exists here purely so the
-    difference between the two guarantees is visible side by side, and it
-    carries the DEMO SHORTCUT banner rather than the demonstration-mode one.
+
+def users(request):
+    """Who is registered, and whose keys this machine holds.
+
+    Registering runs owner_client.register() in this process: the keypairs are
+    generated into THIS machine's keystore and only the public keys are sent
+    to the API.  That is the console standing in for a user's device, so the
+    page carries the DEMONSTRATION MODE banner.
+
+    The "key on this device" column is the whole story of what the console can
+    do: it can act as a user only if their key is in the local keystore.  The
+    vault's database has no private key for anybody.
     """
-    files = _summaries()
-    selected_id = request.GET.get("file_id") or request.POST.get("file_id") or ""
-    as_user = request.GET.get("as_user") or request.POST.get("as_user") or ""
-
-    file = File.objects.filter(file_id=selected_id).first() if selected_id else None
-    outcome = None
-    transport = InProcessTransport(request)
-
-    if request.method == "POST" and file is not None and as_user:
-        status, body = transport.get(
-            f"/api/{file.mechanism}/demo-download-shortcut/{file.file_id}/",
-            {"as_user": as_user})
-        if status == 200:
-            # content_b64, not content_utf8: the endpoint sets the latter to
-            # None for anything that is not valid UTF-8, and rendering an image
-            # needs the raw bytes anyway.
-            plaintext = base64.b64decode(body.get("content_b64", ""))
-            outcome = {"state": "allowed", "warning": body.get("warning"),
-                       **_rendered(plaintext)}
-        elif status == 403:
-            outcome = {"state": "denied",
-                       "detail": f"Access Denied - {body.get('detail', 'no valid key')}"}
+    username = ""
+    if request.method == "POST":
+        username = (request.POST.get("username") or "").strip()
+        if not username:
+            messages.error(request, "A username is required.")
         else:
-            outcome = {"state": "error", "detail": f"({status}) {body.get('detail', body)}"}
+            try:
+                owner_client.register(username, transport=InProcessTransport(request))
+            except owner_client.OwnerClientError as exc:
+                messages.error(request, f"Registration failed: {exc}")
+            else:
+                messages.success(
+                    request, f"Registered '{username}'. Public keys sent to the vault; "
+                             f"private keys stored only in this machine's keystore.")
+                return redirect(reverse("console:users"))
 
-    return render(request, "console/view_as_shortcut.html", {
-        "files": files,
-        "file": file,
-        "selected_id": selected_id,
-        "as_user": as_user,
-        "candidates": _candidate_users(file),
-        "outcome": outcome,
-        "exchanges": transport.exchanges,
-        "banner": BANNER_DEMO_SHORTCUT,
+    held = set(client_keystore.usernames())
+    return render(request, "console/users.html", {
+        "accounts": [
+            {"username": name, "key_here": name in held}
+            for name in sorted(UserAccount.objects.values_list("username", flat=True))
+        ],
+        "keystore": str(client_keystore.directory()),
+        "banner": BANNER_DEMO_MODE,
+        "banner_user": username or "the new user",
     })
 
 
 # ===========================================================================
-# 5. Mechanism comparison
+# 6. Mechanism comparison
 # ===========================================================================
 
 
@@ -528,14 +590,16 @@ def mechanisms(request):
     }
 
     tree_files = [
-        {"file_id": f.file_id, "branches": _branch_fingerprints(f),
-         "authorized": sorted(TreeState.objects.get(file=f).known_paths)}
+        {"file_id": f.file_id, "rows": _tree_rows(f),
+         "height": TreeState.objects.get(file=f).height,
+         "authorized": sorted(TreeState.objects.get(file=f).members)}
         for f in File.objects.filter(mechanism=File.TREE)
     ]
     pre_files = [
         {"file_id": f.file_id, "blob": _blob_fingerprint(f),
-         "grants": list(PREGrant.objects.filter(file=f)
-                        .values_list("recipient_username", flat=True))}
+         "threshold": f.pre_state.threshold, "shares": f.pre_state.shares,
+         "grants": sorted(set(PREGrant.objects.filter(file=f)
+                              .values_list("recipient_username", flat=True)))}
         for f in File.objects.filter(mechanism=File.PRE)
     ]
 

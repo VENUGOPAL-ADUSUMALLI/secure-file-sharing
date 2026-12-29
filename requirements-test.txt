@@ -1,0 +1,5 @@
+# Only for running the S3 tests locally: an in-memory imitation of S3.
+# Without it (or without requirements-deploy.txt) those tests are skipped.
+#
+#   pip install -r requirements-deploy.txt -r requirements-test.txt
+moto[s3]==5.2.7

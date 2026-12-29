@@ -53,8 +53,6 @@ telling them apart is the whole point of this UI.
                    text-transform: uppercase; font-size: 12px; margin-bottom: 4px; }
     /* AMBER = the client logic is real, the device separation is simulated. */
     .banner-demo-mode { background:#fff8e6; border-left-color:#d99b00; color:#5a4200; }
-    /* RED = the server genuinely decrypts. A weaker guarantee entirely. */
-    .banner-demo-shortcut { background:#fdeaea; border-left-color:#b02020; color:#6b0f0f; }
 
     .denied  { background:#fdeaea; border:1px solid #e8bcbc; padding:14px; color:#6b0f0f; }
     .allowed { background:#f2fbf4; border:1px solid #bde5c8; padding:14px; }
@@ -80,6 +78,7 @@ telling them apart is the whole point of this UI.
       <a href="{% url 'console:dashboard' %}">Files</a>
       <a href="{% url 'console:upload' %}">Upload</a>
       <a href="{% url 'console:view-as' %}">View as user</a>
+      <a href="{% url 'console:users' %}">Users</a>
       <a href="{% url 'console:mechanisms' %}">Mechanisms</a>
     </nav>
   </div>
@@ -87,7 +86,6 @@ telling them apart is the whole point of this UI.
 
 <div class="wrap">
   {% if banner == "demo_mode" %}{% include "console/_banner_demo_mode.html" %}{% endif %}
-  {% if banner == "demo_shortcut" %}{% include "console/_banner_demo_shortcut.html" %}{% endif %}
 
   {% if messages %}
     {% for message in messages %}

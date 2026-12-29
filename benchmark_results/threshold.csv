@@ -1,0 +1,13 @@
+experiment,operation,mechanism,group,file_mib,split,files,total_ms,client_ms,server_ms,key_ops,requests,bytes_up,reps
+threshold,read,pre,,,1-of-1,,5.222,1.532,3.718,,1,0,3
+threshold,share,pre,,,1-of-1,,12.083,0.971,11.129,,3,483,3
+threshold,revoke,pre,,,1-of-1,,8.355,0.045,8.318,0,2,47,3
+threshold,read,pre,,,2-of-3,,13.26,2.379,10.88,,3,0,3
+threshold,share,pre,,,2-of-3,,26.621,1.758,24.863,,5,1449,3
+threshold,revoke,pre,,,2-of-3,,19.771,0.09,19.682,0,4,141,3
+threshold,read,pre,,,3-of-5,,16.907,3.119,13.669,,4,0,3
+threshold,share,pre,,,3-of-5,,38.939,2.418,36.521,,7,2415,3
+threshold,revoke,pre,,,3-of-5,,27.929,0.093,27.835,0,6,235,3
+threshold,read,pre,,,5-of-5,,25.66,4.691,20.976,,6,0,3
+threshold,share,pre,,,5-of-5,,40.211,2.423,37.787,,7,2415,3
+threshold,revoke,pre,,,5-of-5,,28.589,0.095,28.494,0,6,235,3

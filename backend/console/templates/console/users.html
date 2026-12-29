@@ -1,0 +1,39 @@
+{% extends "console/base.html" %}
+{% block title %}Users — E2EE Vault Console{% endblock %}
+{% block content %}
+  <h1>Users</h1>
+  <p class="sub">The vault stores <strong>public keys only</strong>. Private keys live in a
+    keystore on the user's device — for this console, <code>{{ keystore }}</code>.</p>
+
+  <form method="post">
+    {% csrf_token %}
+    <label for="username">Register a new user</label>
+    <input type="text" name="username" id="username" required placeholder="e.g. alice">
+    <button type="submit">Register</button>
+  </form>
+
+  <h2>Registered users</h2>
+  {% if accounts %}
+    <table>
+      <tr><th>User</th><th>Key on this device?</th></tr>
+      {% for account in accounts %}
+        <tr>
+          <td>{{ account.username }}</td>
+          <td>{% if account.key_here %}<span class="unchanged">yes</span> — the console can act as them
+              {% else %}<span class="rotated">no</span> — registered from another device; the console cannot act as them{% endif %}</td>
+        </tr>
+      {% endfor %}
+    </table>
+  {% else %}
+    <div class="card"><em>Nobody is registered yet.</em></div>
+  {% endif %}
+
+  <p class="note">
+    Registering generates an RSA keypair and an Umbral keypair <em>here</em>, writes
+    the private halves to the keystore file, and sends the two public keys to
+    <code>POST /api/users/</code>. Every later action as that user starts by signing
+    a login challenge with the stored key — the API accepts no request that merely
+    claims a name. The same thing from a terminal:
+    <code>python owner_client.py register alice</code>.
+  </p>
+{% endblock %}

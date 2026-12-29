@@ -1,0 +1,19 @@
+# Extra packages for a DEPLOYED server (PostgreSQL + S3 + gunicorn).
+#
+# Not needed to develop or to run the tests: with none of these installed the
+# server uses SQLite and stores blobs on local disk, and the S3 tests skip.
+#
+#   pip install -r requirements.txt -r requirements-deploy.txt
+#
+# See DEPLOY.md.
+
+# S3 as the blob store (VAULT_STORAGE=s3)
+django-storages[s3]==1.14.6
+boto3==1.45.8
+
+# PostgreSQL / Amazon RDS (DATABASE_URL=postgres://...)
+psycopg[binary]==3.3.11
+
+# The application server, and static files for the admin
+gunicorn==27.0.1
+whitenoise==6.12.0

@@ -11,13 +11,15 @@
   </div>
 
   <table>
-    <tr><th></th><th>naive</th><th>tree</th><th>PRE</th></tr>
-    <tr><td>Keys stored per file</td><td>one per recipient</td><td>one per branch</td><td>one capsule + one kfrag per recipient</td></tr>
-    <tr><td>Revoke: re-encrypt file?</td><td>yes</td><td>yes</td><td><span class="unchanged">no</span></td></tr>
-    <tr><td>Revoke: new DEK?</td><td>yes</td><td>yes</td><td><span class="unchanged">no</span></td></tr>
-    <tr><td>Revoke: others' keys change?</td><td>all of them</td><td>everyone on the branch</td><td><span class="unchanged">none</span></td></tr>
-    <tr><td>Revoke cost</td><td>O(n)</td><td>O(log n)</td><td><strong>O(1)</strong></td></tr>
-    <tr><td>Crypto ops on revoke</td><td>1 + n</td><td>3</td><td><strong>0</strong></td></tr>
+    <tr><th></th><th>naive</th><th>tree</th><th>PRE</th><th>ABE</th></tr>
+    <tr><td>Access is granted to</td><td>a list of people</td><td>a list of people</td><td>a list of people</td><td><strong>a policy over attributes</strong></td></tr>
+    <tr><td>Keys stored per file</td><td>one per recipient</td><td>one leaf key per member + two links per node</td><td>one capsule + one kfrag per recipient</td><td>one sealed DEK, no recipient list</td></tr>
+    <tr><td>Revoke: re-encrypt file?</td><td>yes</td><td>yes</td><td><span class="unchanged">no</span></td><td>yes — every file using the attribute</td></tr>
+    <tr><td>Revoke: new DEK?</td><td>yes</td><td>yes</td><td><span class="unchanged">no</span></td><td>yes</td></tr>
+    <tr><td>Revoke: others' keys change?</td><td>all of them</td><td>only the keys on one path</td><td><span class="unchanged">none</span></td><td>every other holder of the attribute</td></tr>
+    <tr><td>Revoke cost</td><td>O(n)</td><td>O(log n)</td><td><strong>O(1)</strong></td><td>O(holders) + O(files)</td></tr>
+    <tr><td>Crypto ops on revoke</td><td>1 + n</td><td>≤ 2·log₂(n) + 1</td><td><strong>0</strong></td><td>one key per other holder, one seal per file</td></tr>
+    <tr><td>Share with one more person</td><td>1 unwrap + 1 wrap, per file</td><td>about 1 link, per file</td><td>1 kfrag, per file</td><td><strong>1 key, for every file they qualify for</strong></td></tr>
   </table>
 
   {% if active == "naive" %}
@@ -30,30 +32,58 @@
          ciphertext plus its own wrapped key, decrypts locally, re-encrypts locally, and
          commits only ciphertext and wrapped keys. The server never receives plaintext.</p>
     </div>
+  {% elif active == "abe" %}
+    <h2>Attribute-based encryption</h2>
+    <div class="card">
+      <p>The other three mechanisms share a file with a list of people. ABE shares it
+         with a <strong>rule</strong> — "finance and (manager or auditor)" — and the DEK
+         is sealed once under that rule. Anyone whose attribute key satisfies it can
+         open the file, including people given the attributes long after the upload.
+         That makes sharing cheap: one key per person, however many files they then
+         qualify for.</p>
+      <p>Revocation is the expensive side. An issued key cannot be recalled, so the
+         <em>attribute</em> moves to a new version: every other holder is issued a
+         new key and every file using the attribute is re-encrypted. The owner is the
+         ABE authority for their own files; the master key stays on their device.</p>
+      <p>Files uploaded from this console use one "readers" attribute per file, so
+         they behave like the other mechanisms. Policies over several attributes are
+         available from <code>owner_client.py abe-upload</code>.</p>
+    </div>
+    {% for entry in examples.abe %}
+      <div class="card"><strong>{{ entry.file_id }}</strong> — policy
+        <span class="mono">{{ entry.policy }}</span> — currently satisfied by
+        <span class="mono">{{ entry.recipients|join:", "|default:"nobody" }}</span></div>
+    {% empty %}
+      <div class="card"><em>No ABE files uploaded yet.</em></div>
+    {% endfor %}
   {% elif active == "tree" %}
     <h2>Key tree</h2>
     <div class="card">
-      <p>Members sit under branches. Revoking one person rotates <strong>only their
-         branch key</strong> and re-wraps the new DEK once per branch — three wrap
-         operations regardless of how many people sit under it. Members of the other
-         branch keep the key they already had.</p>
-      <p>Because <code>key_tree.revoke_bob()</code> hardcodes both the user removed and
-         the branch rotated, only <code>bob</code> can be revoked from a tree file.</p>
+      <p>Members sit at the leaves of a binary tree and each holds the keys on the
+         path from their leaf to the root. Revoking one person <strong>rotates only
+         the keys on their path</strong> and encrypts each new key for the two
+         subtrees below it — at most two encryptions per level, however many people
+         are in the group. Everyone under a different subtree keeps the keys they
+         already had.</p>
+      <p>Any member can be revoked, members can join after upload, and the vault
+         stores only <em>encrypted</em> node keys: each leaf key is wrapped under
+         its member's public key, so the server cannot open the tree.</p>
     </div>
-    <h2>Live tree files — current branch keys</h2>
+    <h2>Live tree files — current key versions</h2>
     {% if tree_files %}
       {% for entry in tree_files %}
         <div class="card">
           <p><strong>{{ entry.file_id }}</strong> — authorized: <span class="mono">{{ entry.authorized|join:", " }}</span></p>
+          <p>height {{ entry.height }} — each member holds {{ entry.height|add:1 }} keys</p>
           <table>
-            <tr><th>Branch</th><th>Key fingerprint</th></tr>
-            {% for name, fp in entry.branches.items %}<tr><td class="mono">{{ name }}</td><td class="mono">{{ fp }}</td></tr>{% endfor %}
+            <tr><th>Node</th><th>Role</th><th>Key version</th></tr>
+            {% for row in entry.rows %}<tr><td class="mono">{{ row.name }}</td><td>{{ row.role }}</td><td class="mono">{{ row.version }}</td></tr>{% endfor %}
           </table>
         </div>
       {% endfor %}
-      <p class="note">Revoke <code>bob</code> from a tree file and come back: <code>n1</code>'s
-        fingerprint will have changed and <code>n2</code>'s will not. The file's own page shows
-        that before/after comparison directly after the revocation.</p>
+      <p class="note">Revoke anyone from a tree file and come back: the versions on that
+        member's path will have gone up and every other node's will not. The file's own
+        page shows that before/after comparison directly after the revocation.</p>
     {% else %}
       <div class="card"><em>No tree files uploaded yet.</em></div>
     {% endif %}
