@@ -142,6 +142,16 @@ class UserRegisterSerializer(serializers.Serializer):
     # Umbral public key -- used by PRE, and to verify this user's logins.
     umbral_public_key_b64 = Base64Field()
 
+    # Web app only: the private keys, encrypted in the browser under the
+    # user's password.  Opaque to the server (see services.set_key_bundle).
+    key_bundle = serializers.JSONField(required=False)
+
+
+class KeyBundleSerializer(serializers.Serializer):
+    """PUT /api/account/key-bundle/ -- replace the caller's encrypted bundle."""
+
+    key_bundle = serializers.JSONField()
+
 
 class PublicKeysSerializer(serializers.Serializer):
     """POST /api/users/public-keys/ -- whose public keys the caller wants."""

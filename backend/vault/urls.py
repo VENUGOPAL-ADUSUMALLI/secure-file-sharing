@@ -16,6 +16,13 @@ urlpatterns = [
     # Login: sign a nonce with your own secret key, get a token.
     path("auth/challenge/", views.auth_challenge, name="auth-challenge"),
     path("auth/token/", views.auth_token, name="auth-token"),
+    # Web app: the user's keys, encrypted in their browser under their
+    # password.  Open because it is needed BEFORE login; opaque to the server.
+    path("users/<str:username>/key-bundle/", views.key_bundle, name="key-bundle"),
+
+    # Logged in: the caller's own account, and signing out.
+    path("account/", views.account, name="account"),
+    path("auth/logout/", views.auth_logout, name="auth-logout"),
 
     # --- everything below requires a login token ---------------------------
     # Inspection: what the server currently stores.

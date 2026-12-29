@@ -27,6 +27,7 @@ trusts a name that arrived in a request body.
 """
 
 import base64
+import json
 
 from cryptography.hazmat.primitives import serialization
 from django.conf import settings
@@ -91,6 +92,48 @@ def register_user(username: str, public_key_pem: str, umbral_public_key: bytes) 
         ).decode(),
         umbral_public_key=pre_sharing.public_key_to_bytes(umbral_pk),
     )
+
+
+KEY_BUNDLE_MAX_BYTES = 16 * 1024
+_KEY_BUNDLE_FIELDS = {"v", "kdf", "iterations", "salt_b64", "iv_b64", "ciphertext_b64"}
+
+
+def set_key_bundle(username: str, bundle) -> UserAccount:
+    """Store a user's password-encrypted key bundle (web app).
+
+    The bundle was encrypted in the user's browser; the server cannot open it
+    and does not try.  It only checks the shape, so that the directory never
+    hands back something that is not a bundle -- and refuses anything that
+    looks like an unencrypted private key sent by mistake.
+    """
+    account = _account(username)
+    if not isinstance(bundle, dict) or set(bundle) != _KEY_BUNDLE_FIELDS:
+        raise VaultError("key_bundle must have exactly the fields: "
+                         + ", ".join(sorted(_KEY_BUNDLE_FIELDS)))
+    text = json.dumps(bundle, sort_keys=True)
+    if len(text) > KEY_BUNDLE_MAX_BYTES:
+        raise VaultError("key_bundle is too large")
+    if "PRIVATE KEY" in text:
+        raise VaultError("key_bundle must be encrypted -- it contains a private key in the clear")
+    if bundle["kdf"] != "PBKDF2-SHA256" or not isinstance(bundle["iterations"], int) \
+            or bundle["iterations"] < 100_000:
+        raise VaultError("key_bundle must use PBKDF2-SHA256 with at least 100000 iterations")
+    for name in ("salt_b64", "iv_b64", "ciphertext_b64"):
+        try:
+            base64.b64decode(bundle[name], validate=True)
+        except Exception:
+            raise VaultError(f"key_bundle.{name} is not valid base64")
+    account.key_bundle = text
+    account.save(update_fields=["key_bundle"])
+    return account
+
+
+def key_bundle(username: str) -> dict:
+    """A user's encrypted key bundle, as they stored it."""
+    account = _account(username)
+    if not account.key_bundle:
+        raise VaultError(f"'{username}' has no key bundle stored on the server")
+    return json.loads(account.key_bundle)
 
 
 def _account(username: str) -> UserAccount:

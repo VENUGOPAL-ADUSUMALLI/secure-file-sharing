@@ -41,6 +41,13 @@ class UserAccount(models.Model):
     # signature a user logs in with -- see auth_protocol.py.
     umbral_public_key = models.BinaryField()
 
+    # Web app only: the user's private keys, ENCRYPTED IN THE BROWSER under a
+    # key derived from their password, as an opaque JSON document.  The server
+    # never sees the password and cannot open this; it stores it so the user
+    # can sign in from another browser.  Empty for users of the command-line
+    # clients, whose keys stay in a local keystore file.
+    key_bundle = models.TextField(blank=True, default="")
+
     created_at = models.DateTimeField(auto_now_add=True)
 
     def __str__(self):

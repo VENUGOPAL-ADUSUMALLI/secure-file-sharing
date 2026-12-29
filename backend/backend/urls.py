@@ -4,9 +4,13 @@ from django.conf import settings
 from django.contrib import admin
 from django.urls import include, path
 
+from . import webapp
+
 urlpatterns = [
     path("admin/", admin.site.urls),
     path("api/", include("vault.urls")),
+    # The web app: static files that run in the user's browser (web/dist).
+    *webapp.urlpatterns,
 ]
 
 if settings.VAULT_ENABLE_CONSOLE:

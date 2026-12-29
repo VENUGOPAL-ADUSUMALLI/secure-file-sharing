@@ -26,3 +26,7 @@ backend/staticfiles/
 
 # Cached user identities for benchmark.py (private keys of made-up users)
 .bench-keys/
+
+# Web app
+web/node_modules/
+web/dist/

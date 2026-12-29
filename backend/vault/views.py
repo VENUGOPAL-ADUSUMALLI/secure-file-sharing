@@ -70,7 +70,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 
 from . import auth, blobs, services
-from .models import File, UserAccount
+from .models import AuthToken, File, UserAccount
 from .serializers import (
     ABEAuthoritySerializer,
     ABECommitRevokeSerializer,
@@ -79,6 +79,7 @@ from .serializers import (
     AuthChallengeSerializer,
     AuthTokenSerializer,
     BlobCompleteSerializer,
+    KeyBundleSerializer,
     NaiveCommitRevokeSerializer,
     NaiveShareSerializer,
     NaiveUploadSerializer,
@@ -103,6 +104,8 @@ def _file_summary(file: File) -> dict:
         "mechanism": file.mechanism,
         "storage_path": file.storage_path,
         "created_at": file.created_at,
+        # Size of the stored CIPHERTEXT, in bytes.
+        "size": file.blob_size,
         # naive: one entry per user. tree/pre: filled in below or left empty.
         "recipients": sorted(r.recipient_username for r in rows),
         # tree only: the members of the key tree.
@@ -159,11 +162,67 @@ def users(request):
     serializer.is_valid(raise_exception=True)
     data = serializer.validated_data
     try:
-        account = services.register_user(
-            data["username"], data["public_key_pem"], data["umbral_public_key_b64"])
+        with transaction.atomic():
+            account = services.register_user(
+                data["username"], data["public_key_pem"], data["umbral_public_key_b64"])
+            if "key_bundle" in data:
+                # All or nothing: a web account without its bundle could never
+                # be signed in to.
+                services.set_key_bundle(account.username, data["key_bundle"])
     except services.VaultError as exc:
         return _bad_request(exc)
     return Response(UserAccountSerializer(account).data, status=status.HTTP_201_CREATED)
+
+
+@api_view(["GET"])
+@permission_classes([AllowAny])
+def key_bundle(request, username):
+    """GET /api/users/<username>/key-bundle/ -- the user's ENCRYPTED keys.
+
+    Open, because it is needed before login: the browser fetches the bundle,
+    unlocks it with the password locally, and only then can sign a challenge.
+    What is served is ciphertext under a password-derived key the server never
+    had.  The cost of serving it openly is that anyone can try passwords
+    against it offline -- which is why the client uses a slow KDF and the app
+    asks for a strong password.
+    """
+    try:
+        bundle = services.key_bundle(username)
+    except services.VaultError as exc:
+        return Response({"detail": str(exc)}, status=status.HTTP_404_NOT_FOUND)
+    return Response({"username": username, "key_bundle": bundle})
+
+
+@api_view(["GET", "PUT"])
+def account(request):
+    """GET /api/account/ -- who the token belongs to.
+    PUT /api/account/ {"key_bundle": ...} -- replace the caller's encrypted
+    bundle (a password change re-locks the same keys under a new password)."""
+    caller = _caller(request)
+    if request.method == "PUT":
+        serializer = KeyBundleSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            services.set_key_bundle(caller, serializer.validated_data["key_bundle"])
+        except services.VaultError as exc:
+            return _bad_request(exc)
+    record = UserAccount.objects.get(username=caller)
+    return Response({
+        "username": caller,
+        "created_at": record.created_at,
+        "has_key_bundle": bool(record.key_bundle),
+        "sessions": AuthToken.objects.filter(user=record).count(),
+    })
+
+
+@api_view(["POST"])
+def auth_logout(request):
+    """POST /api/auth/logout/ {"everywhere": bool} -- discard the caller's token(s)."""
+    if request.data.get("everywhere"):
+        AuthToken.objects.filter(user_id=_caller(request)).delete()
+    else:
+        request.auth.delete()
+    return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 @api_view(["GET"])
